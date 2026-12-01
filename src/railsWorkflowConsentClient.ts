@@ -8,8 +8,8 @@ import { HttpsEventTransport, type UploadTransport } from './httpsEventTransport
 import { utcTime, validConsentState, type EvidenceConsentState } from './evidenceConsent';
 import { validDisclosureState, type DisclosureState } from './assessmentDisclosure';
 import { validProcessingReceipt, type ProcessingState } from './processingConsent';
-import { validWorkflowPolicy, validWorkflowStartBundle, validWorkflowSourceBundle, WORKFLOW_CONSENT_VERSION,
- type WorkflowPolicy, type WorkflowStartBundle, type WorkflowSourceBundle } from './assessmentWorkflowContract';
+import { validAdvertisedWorkflowPolicy, validWorkflowStartBundle, validWorkflowSourceBundle, WORKFLOW_CONSENT_VERSION,
+ type AdvertisedWorkflowPolicy, type WorkflowStartBundle, type WorkflowSourceBundle } from './assessmentWorkflowContract';
 
 export interface WorkflowReceipts { workflowId: string; state: 'active' | 'blocked'; status: AssessmentServerStatus;
  upload: EvidenceConsentState; disclosure: DisclosureState; processing: ProcessingState; confirmations: DisclosureState[] }
@@ -44,9 +44,9 @@ export class RailsWorkflowConsentClient {
 		throw new AssessmentApiError('protocol');
 	}
 	dispose(): void { if (this.transport instanceof HttpsEventTransport) { this.transport.dispose(); } }
-	async policy(auth: AssessmentAuthentication, signal: AbortSignal): Promise<WorkflowPolicy> {
+	async policy(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AdvertisedWorkflowPolicy> {
 		const data = await this.send(auth, '/policy', 'GET', undefined, signal, false, 'policy');
-		if (!validWorkflowPolicy(data, auth.connection.codingSessionId)) { throw new AssessmentApiError('unavailable'); }
+		if (!validAdvertisedWorkflowPolicy(data, auth.connection.codingSessionId)) { throw new AssessmentApiError('unavailable'); }
 		return data;
 	}
 	async start(auth: AssessmentAuthentication, bundle: WorkflowStartBundle, signal: AbortSignal): Promise<WorkflowReceipts> {

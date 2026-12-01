@@ -45,12 +45,16 @@ export const WORKFLOW_CONSENT_VERSION = 'assessment-workflow.v1';
 export const WORKFLOW_SOURCE_MODE = 'extension_launched_only';
 export const WORKFLOW_PROVIDERS = ['claude', 'codex'] as const;
 export type WorkflowProvider = typeof WORKFLOW_PROVIDERS[number];
+const ADVERTISED_WORKFLOW_PROVIDERS = [...WORKFLOW_PROVIDERS, 'cursor', 'copilot'] as const;
 export interface WorkflowPolicy {
 	consent_version: typeof WORKFLOW_CONSENT_VERSION;
 	source_mode: typeof WORKFLOW_SOURCE_MODE;
 	providers: WorkflowProvider[];
 	processor_policy: AssessmentProcessorPolicy;
 }
+export type AdvertisedWorkflowPolicy = Omit<WorkflowPolicy, 'providers'> & {
+	providers: (typeof ADVERTISED_WORKFLOW_PROVIDERS)[number][];
+};
 export interface WorkflowStartRequest {
 	request_id: string;
 	local_recording_session_id: string;
@@ -69,16 +73,20 @@ export interface WorkflowSourceRequest {
 }
 const uuid = (value: unknown): value is string => isUuid(value) && value === value.toLowerCase();
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const providers = (value: unknown): value is WorkflowProvider[] => Array.isArray(value) && value.length > 0
-	&& value.length <= WORKFLOW_PROVIDERS.length && new Set(value).size === value.length
-	&& value.every(item => WORKFLOW_PROVIDERS.includes(item));
+function validProviders<Provider extends string>(value: unknown, allowed: readonly Provider[]): value is Provider[] {
+	return Array.isArray(value) && value.length > 0 && value.length <= allowed.length
+		&& new Set(value).size === value.length && value.every(item => allowed.includes(item));
+}
 
 /** Authentication/TLS must establish the origin; a policy digest alone is not server authentication. */
-export function validWorkflowPolicy(value: unknown, codingSessionId: string): value is WorkflowPolicy {
+export function validAdvertisedWorkflowPolicy(value: unknown, codingSessionId: string): value is AdvertisedWorkflowPolicy {
 	return exactObject(value, ['consent_version', 'source_mode', 'providers', 'processor_policy'])
 		&& value.consent_version === WORKFLOW_CONSENT_VERSION && value.source_mode === WORKFLOW_SOURCE_MODE
-		&& providers(value.providers) && validAssessmentProcessorPolicy(value.processor_policy)
+		&& validProviders(value.providers, ADVERTISED_WORKFLOW_PROVIDERS) && validAssessmentProcessorPolicy(value.processor_policy)
 		&& value.processor_policy.coding_session_id === codingSessionId && value.processor_policy.evaluation_enabled;
+}
+export function validWorkflowPolicy(value: unknown, codingSessionId: string): value is WorkflowPolicy {
+	return validAdvertisedWorkflowPolicy(value, codingSessionId) && validProviders(value.providers, WORKFLOW_PROVIDERS);
 }
 export function validWorkflowStartRequest(value: unknown): value is WorkflowStartRequest {
 	return exactObject(value, ['request_id', 'local_recording_session_id', 'consent_version', 'approval_action',
@@ -88,7 +96,7 @@ export function validWorkflowStartRequest(value: unknown): value is WorkflowStar
 		&& Array.isArray(value.approved_workspace_ids) && value.approved_workspace_ids.length > 0
 		&& value.approved_workspace_ids.length <= 32 && value.approved_workspace_ids.every(hash)
 		&& new Set(value.approved_workspace_ids).size === value.approved_workspace_ids.length
-		&& providers(value.providers) && hash(value.processing_policy_digest)
+		&& validProviders(value.providers, WORKFLOW_PROVIDERS) && hash(value.processing_policy_digest)
 		&& Buffer.byteLength(JSON.stringify(value)) <= 4096;
 }
 export function validWorkflowSourceRequest(value: unknown): value is WorkflowSourceRequest {

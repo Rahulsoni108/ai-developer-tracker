@@ -58,13 +58,14 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   this.listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => this.schedule(), stopped: () => this.clear(), cancelled: () => this.clear() });
  }
  async prepare(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void> {
-  this.clear(); const generation = this.generation; const policy = await this.client.policy(auth, signal);
+  this.clear(); const generation = this.generation; const advertised = await this.client.policy(auth, signal);
   const available = await this.availableProviders();
   if (!available.includes('codex')) {
    const native = await this.client.sessionCapabilities(auth, signal);
    if (native?.modes.native_confirmed.includes('codex')) { available.push('codex'); }
   }
-  policy.providers = policy.providers.filter(provider => available.includes(provider));
+  const policy: WorkflowPolicy = { ...advertised,
+   providers: advertised.providers.filter((provider): provider is WorkflowProvider => available.some(item => item === provider)) };
   if (!policy.providers.length) { throw new AssessmentApiError('unavailable'); }
   if (generation !== this.generation || signal.aborted || !validWorkflowPolicy(policy, auth.connection.codingSessionId)) { throw new AssessmentApiError('cancelled'); }
   this.prepared = { auth, policy, workspaces: [...this.workspaceIds()].sort(), approved: false };

@@ -9,7 +9,7 @@ import { AssessmentController } from '../assessmentController';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
-import { validWorkflowStartBundle, validWorkflowSourceBundle, type WorkflowPolicy } from '../assessmentWorkflowContract';
+import { validWorkflowStartBundle, validWorkflowSourceBundle, type WorkflowPolicy, type WorkflowProvider } from '../assessmentWorkflowContract';
 import { validNativeSourceBundle, nativeIdentityDigest, NATIVE_SESSION_VERSION } from '../assessmentNativeSession';
 import { PROCESSING_DISPATCH_LIMITATIONS } from '../processorPolicy';
 import { NativeCodexCapture } from '../nativeCodexCapture';
@@ -48,6 +48,7 @@ suite('Explicit workflow consent integration', () => {
  let disclosures: { request: DisclosureRequest; receipt: Record<string,unknown> }[];
  let processing: Map<string,{ request: ProcessingRequest; receipt: Record<string,unknown> }>;
  let workspaceIds: string[]; let mutation: ((value: unknown) => unknown) | undefined;
+ let availableProviders: WorkflowProvider[]; let consentNotice: string | undefined;
  let nativeSupported: boolean; let nativeSources: { sourceSessionId: string; workspaceId: string }[];
  let refreshFailures: WorkflowRefreshFailure[]; let refreshHttpStatus: number | undefined; let diagnosticThrows: boolean;
  let processingLedger: AssessmentProcessingConsent;
@@ -113,6 +114,7 @@ suite('Explicit workflow consent integration', () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-'))); queue = await openTestWorkerQueue({ scheme: 'file', fsPath: root }, []);
   secrets = new Map(); memory = new Map(); accepted = true; dialogs = 0; oldUploadDialogs = 0; requests = []; initial = undefined;
   uploadId = randomUUID(); revoked = false; windowsClosed = false; disclosures = []; processing = new Map(); workspaceIds = [W]; mutation = undefined; fail = undefined; nativeSupported = false; nativeSources = [];
+  availableProviders = ['claude', 'codex']; consentNotice = undefined;
   refreshFailures = []; refreshHttpStatus = undefined; diagnosticThrows = false;
   refreshClock = undefined; onRefreshRequest = undefined;
   auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: END }, credential: 'adt_ext_' + 'a'.repeat(43) };
@@ -123,10 +125,10 @@ suite('Explicit workflow consent integration', () => {
   processingLedger = new AssessmentProcessingConsent({ get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } }, queue,
    { send: async () => { throw new Error('Workflow receipts must not issue independent consent requests'); } }, () => []);
   workflow = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
-   new RailsWorkflowConsentClient(transport), () => workspaceIds, async notice => { dialogs++; assert.ok(notice.includes('Synthetic Processor')); return accepted; },
+   new RailsWorkflowConsentClient(transport), () => workspaceIds, async notice => { dialogs++; consentNotice = notice; assert.ok(notice.includes('Synthetic Processor')); return accepted; },
    (identity, state) => processingLedger.acceptWorkflowReceipt({ auth: identity, localSessionIds: controller.associatedRecordingSessionIds,
     currentRecording: state.request.local_recording_session_id, current: () => controller.isAssociatedSession(state.request.local_recording_session_id) && !controller.view.archiving }, state),
-   undefined, undefined, diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
+   undefined, async () => [...availableProviders], diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
    () => refreshClock ? refreshClock() : process.hrtime.bigint());
   const api: AssessmentApiClient = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
    startOrResume: async () => { throw new Error('Legacy start must not be called'); }, submit: async () => { throw new Error('Not a finalization test'); } };
@@ -146,6 +148,19 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
   assert.ok(await queue.getPendingCount());
   assert.equal([...secrets.values()].some(s => s.includes(auth.credential) && s.startsWith('{')), false);
+ });
+ test('starts with the four-provider Rails policy using only the available supported provider', async () => {
+  availableProviders = ['claude'];
+  mutation = value => value && typeof value === 'object' && 'providers' in value
+   ? { ...value, providers: ['claude', 'codex', 'cursor', 'copilot'] } : value;
+
+  await controller.start();
+
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['claude']);
+  assert.match(consentNotice ?? '', /tracker for claude may record/);
+  assert.doesNotMatch(consentNotice ?? '', /cursor|copilot/i);
  });
  test('realistic independent serialization times still activate recording and encrypted protocol-2 capture', async () => {
   mutation = value => {
