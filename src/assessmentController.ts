@@ -104,6 +104,7 @@ export class AssessmentController {
 	}
 	private auth?: AssessmentAuthentication;
 	get mode(): AssessmentApiClient['mode'] { return this.api.mode; }
+	get hasUnfinishedConnection(): boolean { return !!this.metadata && this.metadata.phase !== 'submitted'; }
 	get workflowStartPending(): boolean { return this.starting && !!this.workflow && this.api.mode === 'rails'; }
 	observeView(listener: (view: AssessmentView) => void): { dispose(): void } {
 		this.viewListeners.add(listener);

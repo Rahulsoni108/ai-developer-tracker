@@ -417,8 +417,28 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		assert.equal(consent?.receipt, undefined); assert.equal(await queue.getPendingCount(), 0);
 	});
 
-	test('rejects bad pairing, untrusted origin/endpoint, malformed control envelopes, duplicates and expired credentials', async () => {
-		await assert.rejects(api.pair('WRONG', AbortSignal.timeout(1000)), AssessmentApiError);
+	test('distinguishes rejected pairing codes from rejected bearer credentials and allows a valid retry', async () => {
+		const rejected = { code: 'rejected' };
+		assert.equal(controller.hasUnfinishedConnection, false);
+		await assert.rejects(api.pair('123456', AbortSignal.timeout(1000)), rejected);
+		assert.equal(requests.length, 0);
+
+		await controller.pair('ABCD-EFGH-JKLM-NPQ2');
+		assert.equal(controller.view.reason, 'rejected');
+		assert.equal(recording.isRecording, false);
+
+		await controller.pair(PAIR_CODE);
+		assert.equal(controller.view.state, 'paired');
+		assert.equal(controller.view.reason, undefined);
+		assert.equal(controller.hasUnfinishedConnection, true);
+		await assert.rejects(api.pair(PAIR_CODE, AbortSignal.timeout(1000)), rejected);
+
+		const auth = await identity();
+		revoked = true;
+		await assert.rejects(api.getStatus(auth, AbortSignal.timeout(1000)), { code: 'authentication' });
+	});
+
+	test('rejects untrusted pairing origins/endpoints, malformed control envelopes, duplicates and expired credentials', async () => {
 		for (const mutation of [(value: Record<string, unknown>) => ({ ...value, api_origin: 'https://untrusted.invalid' }),
 			(value: Record<string, unknown>) => ({ ...value, upload_endpoint: origin + '/wrong' }),
 			(value: Record<string, unknown>) => ({ ...value, credential_expires_at: '2000-01-01T00:00:00.000Z' }),

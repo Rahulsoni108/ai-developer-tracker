@@ -15,6 +15,12 @@ import type { PreparedEventBatch } from './eventBatchManager';
 import type { AssessmentApprovalBinding } from './assessmentEventApproval';
 
 const BASE = '/api/v2/coding_session/extension';
+
+export function isRailsPairingCode(code: string): boolean {
+	return code.length <= 64 && /^[A-Za-z0-9-]+$/.test(code)
+		&& /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{16}$/.test(code.replace(/-/g, '').toUpperCase());
+}
+
 interface PermitScope { binding: AssessmentApprovalBinding; localSessionId: string; batchId: string; eventIds: string[]; endpoint: string; credentialDigest: string }
 /** Process-local capability issued only after authenticated Rails status and receipt/scope validation.
  * Pins the reviewed R4.2D protocol; it is not a server capability advertisement or execution attestation. */
@@ -39,7 +45,7 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 		this.disclosures = new RailsDisclosureConsentClient(transport, timeoutMs);
 	}
 	async pair(code: string, signal: AbortSignal) {
-		if (code.length > 64 || !/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{16}$/.test(code.replace(/-/g, '').toUpperCase())) { throw new AssessmentApiError('rejected'); }
+		if (!isRailsPairingCode(code)) { throw new AssessmentApiError('rejected'); }
 		const data = await this.send('/pair', 'POST', { pairing_code: code }, undefined, signal);
 		if (!exactObject(data, ['coding_session_id', 'api_origin', 'upload_endpoint', 'credential', 'credential_expires_at', 'status'])
 			|| data.api_origin !== this.origin || data.upload_endpoint !== this.origin + BASE + '/events'
@@ -124,6 +130,7 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 			if (auth) { this.checkAuth(auth); }
 			const response = await this.transport.send({ endpoint: new URL(BASE + path, this.origin), method, ...(auth ? { token: auth.credential } : {}),
 				body: body === undefined ? '' : JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) });
+			if (response.status === 401 && path === '/pair') { throw new AssessmentApiError('rejected'); }
 			if ([401, 403].includes(response.status)) { throw new AssessmentApiError('authentication'); }
 			if (response.status !== 200) { throw new AssessmentApiError(response.status === 409 && path === '/finalize' ? 'evidence_pending' : response.status === 409 || response.status === 422 ? 'rejected'
 				: response.status >= 300 && response.status < 400 ? 'protocol' : 'unavailable'); }

@@ -2,6 +2,7 @@ import { describeAssessmentStart } from './assessmentStartDiagnostics';
 import * as vscode from 'vscode';
 import type { AssessmentController, AssessmentView } from './assessmentController';
 import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
+import { isRailsPairingCode } from './railsAssessmentApiClient';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
 export const PAIR_ASSESSMENT_COMMAND = 'ai-developer-tracker.pairAssessment';
@@ -56,11 +57,32 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 			if (controller.mode === 'unavailable') {
 				void vscode.window.showWarningMessage('Configure a trusted HTTPS assessment.apiOrigin in user settings and reload. No mock fallback is used.'); return;
 			}
+			const existingConnection = 'This IDE already has an assessment connection. Use Show Assessment Status to continue.';
+			if (controller.hasUnfinishedConnection) {
+				void vscode.window.showInformationMessage(existingConnection); return;
+			}
 			if (mockEnabled && (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
 				detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) !== 'Use Local Mock') { return; }
-			const code = await vscode.window.showInputBox({ title: mockEnabled ? 'Pair Assessment (local mock)' : 'Pair Assessment (Rails)', password: true,
-				prompt: mockEnabled ? 'Dummy pairing code: DEMO-ASSESSMENT. Never enter real credentials.' : 'Enter the short-lived pairing code from your OTP-verified assessment page.', ignoreFocusOut: true });
-			if (code !== undefined) { await controller.pair(code.trim()); }
+			const code = await vscode.window.showInputBox({
+				title: mockEnabled ? 'Pair Assessment (local mock)' : 'Pair Assessment (Rails)',
+				password: true,
+				prompt: mockEnabled ? 'Dummy pairing code: DEMO-ASSESSMENT. Never enter real credentials.'
+					: 'Enter the pairing code shown on your assessment page after email verification.',
+				ignoreFocusOut: true,
+				validateInput: mockEnabled ? undefined : value => isRailsPairingCode(value.trim()) ? undefined
+					: 'Enter the 16-character pairing code from your assessment page. The 6-digit email OTP is used in the browser.'
+			});
+			if (code === undefined) { return; }
+			if (controller.hasUnfinishedConnection) {
+				void vscode.window.showInformationMessage(existingConnection); return;
+			}
+			await controller.pair(code.trim());
+			if (controller.view.reason === 'rejected') {
+				void vscode.window.showWarningMessage(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
+					: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
+			} else if (controller.view.reason) {
+				void vscode.window.showWarningMessage('Could not pair the assessment. Open Show Assessment Status for details.');
+			}
 		}),
 		vscode.commands.registerCommand(ENABLE_ASSESSMENT_UPLOADS_COMMAND, () => controller.enableUploads()),
 		vscode.commands.registerCommand(REVOKE_ASSESSMENT_CREDENTIAL_COMMAND, async () => {
