@@ -35,6 +35,7 @@ export class CopilotCapture {
 	private state: CopilotCaptureState = 'not_started';
 	private discovery?: CopilotDiscoveryResult;
 	private startPromise?: Promise<boolean>;
+	private recordingId?: string;
 
 	constructor(
 		private readonly recording: RecordingController,
@@ -44,8 +45,8 @@ export class CopilotCapture {
 		this.lifecycle = recording.addLifecycleListener({
 			prepare: async () => {},
 			started: (id) => { this.startPromise = this.onStarted(id); },
-			stopped: () => { void this.onStopped(); },
-			cancelled: () => { void this.onStopped(); }
+			stopped: id => { if (this.recordingId === id) { void this.onStopped(); } },
+			cancelled: id => { if (this.recordingId === id) { void this.onStopped(); } }
 		});
 	}
 
@@ -54,10 +55,8 @@ export class CopilotCapture {
 	}
 
 	async waitForReady(): Promise<boolean> {
-		if (this.startPromise) {
-			return this.startPromise;
-		}
-		return this.state === 'ready';
+		const startup = this.startPromise;
+		return (!startup || await startup) && this.startPromise === startup && this.state === 'ready';
 	}
 
 	getDiscovery(): CopilotDiscoveryResult | undefined {
@@ -77,6 +76,7 @@ export class CopilotCapture {
 		if (!isCurrent()) {
 			return false;
 		}
+		this.recordingId = recordingId;
 
 		const workspaceId = this.options.approvedWorkspaceId();
 		if (!workspaceId) {
@@ -151,6 +151,9 @@ export class CopilotCapture {
 	}
 
 	async onStopped(): Promise<void> {
+		this.recordingId = undefined;
+		this.startPromise = undefined;
+		this.discovery = undefined;
 		this.reader?.dispose();
 		this.reader = undefined;
 		this.parser?.dispose();

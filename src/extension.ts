@@ -287,9 +287,11 @@ export async function activate(context: vscode.ExtensionContext) {
 				const nativeLabel = nativeProvider && DISCLOSURE_SOURCE_LABELS[nativeProvider];
 				const provider = await vscode.window.showQuickPick(['Codex', 'Claude Code', ...(nativeLabel ? [nativeLabel] : [])],
 					{ title: 'Connect an existing assessment AI chat' });
-				if (!provider) { return; }
+				if (!provider || recording.sessionId !== id) { return; }
 				if (nativeProvider && provider === nativeLabel) {
-					if (!activeNativeIde || !await activeWorkflow?.supportsNative(nativeProvider)) {
+					const supported = await activeWorkflow?.supportsNative(nativeProvider);
+					if (recording.sessionId !== id) { return; }
+					if (!activeNativeIde || !supported) {
 						void vscode.window.showWarningMessage(`${provider} chat capture requires server support and an active assessment recording. Check Show Assessment Status.`);
 						return;
 					}
@@ -346,7 +348,9 @@ export async function activate(context: vscode.ExtensionContext) {
 					return;
 				}
 				if (provider === 'Claude Code') { void vscode.window.showInformationMessage('Native Claude Code connection is unavailable: this adapter verifies only its per-launch authenticated hooks. Existing chats are not scanned or imported. The optional tracked Claude launch remains available.'); return; }
-				if (!activeNativeCodex || !await activeWorkflow?.supportsNative()) {
+				const codexSupported = await activeWorkflow?.supportsNative();
+				if (recording.sessionId !== id) { return; }
+				if (!activeNativeCodex || !codexSupported) {
 					void vscode.window.showWarningMessage(describeNativeChatBlocker(activeWorkflow?.permits(id, 'codex') ?? false)); return;
 				}
 				const configured = vscode.workspace.getConfiguration('ai-developer-tracker.codex').inspect<string>('sessionsDirectory')?.globalValue;
@@ -389,7 +393,11 @@ export async function activate(context: vscode.ExtensionContext) {
 				}
 				await activeNativeCodex.connect(filePath, directory, tracker.getApprovedFolders().map(folder => ({ path: folder.uri.fsPath,
 					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), confirmNativeCodex);
-			} catch { void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace. No unrelated conversation content was imported.'); }
+			} catch {
+				if (recording.sessionId === id) {
+					void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace.');
+				}
+			}
 		}));
 	const captureHealthPoll = setInterval(() => {
 		const id = recording.sessionId; if (!id || !activeAssessment?.isAssociatedSession(id)) { return; }
@@ -458,14 +466,17 @@ export async function activate(context: vscode.ExtensionContext) {
 	} else { queueStatus.text = 'Queue unavailable'; queueStatus.show(); }
 	const tracker = new FileTracker(recording, writer, storageDirectory, reportError);
 	let nativeRecordingWorkspace: { recordingId: string; scope: NonNullable<ReturnType<typeof getNativeWorkspace>> } | undefined;
+	const clearNativeWorkspace = (id: string) => {
+		if (nativeRecordingWorkspace?.recordingId === id) { nativeRecordingWorkspace = undefined; }
+	};
 	context.subscriptions.push(recording.addLifecycleListener({
 		prepare: async () => {},
 		started: recordingId => {
 			const scope = getNativeWorkspace(tracker.getApprovedFolders());
 			nativeRecordingWorkspace = scope && scope.key === getNativeWorkspace()?.key ? { recordingId, scope } : undefined;
 		},
-		stopped: () => { nativeRecordingWorkspace = undefined; },
-		cancelled: () => { nativeRecordingWorkspace = undefined; }
+		stopped: clearNativeWorkspace,
+		cancelled: clearNativeWorkspace
 	}));
 	const correlator = new ActivityCorrelator(recording, writer, {
 		approvedWorkspaces: () => tracker.getApprovedFolders().map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),

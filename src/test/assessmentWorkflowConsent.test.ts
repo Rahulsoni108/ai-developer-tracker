@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, mkdir, writeFile, appendFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { canonicalSha256 } from '../canonicalJson';
 import { RecordingController } from '../recording';
 import { AssessmentController } from '../assessmentController';
@@ -55,7 +56,7 @@ suite('Explicit workflow consent integration', () => {
  let refreshFailures: WorkflowRefreshFailure[]; let refreshHttpStatus: number | undefined; let diagnosticThrows: boolean;
  let processingLedger: AssessmentProcessingConsent;
  let refreshClock: (() => bigint) | undefined;
- let onRefreshRequest: (() => void) | undefined;
+ let onRefreshRequest: (() => void | Promise<void>) | undefined;
  const json = (data: unknown) => ({ status: 200, headers: {}, contentType: 'application/json', body: JSON.stringify({ data: mutation ? mutation(data) : data }) });
  function response(bundle: WorkflowStartBundle | WorkflowSourceBundle) {
   const localId = 'upload' in bundle ? bundle.intent.local_recording_session_id : bundle.disclosure.local_recording_session_id;
@@ -91,7 +92,7 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(request.endpoint.origin, origin); assert.equal(request.token, auth.credential);
   const path = request.endpoint.pathname.endsWith('/session_capabilities/v2') ? 'session_capabilities/v2' : request.endpoint.pathname.split('/').at(-1)!;
   requests.push(path);
-  if (path === 'status') { onRefreshRequest?.(); }
+  if (path === 'status') { await onRefreshRequest?.(); }
   if (path === 'status' && refreshHttpStatus) { return { status: refreshHttpStatus, headers: {}, contentType: 'application/json', body: '{"error":"Synthetic denial"}' }; }
   if (path === fail) { throw new Error('Synthetic network failure'); }
   const body = request.body ? JSON.parse(request.body) : {};
@@ -394,6 +395,31 @@ suite('Explicit workflow consent integration', () => {
   fail = undefined; await workflow.enrollNative(identity, async () => true); assert.equal(secrets.get(entry[0]), entry[1]);
   await assert.rejects(workflow.enrollNative({ ...identity, sourceFileReference: 'codex-file:' + 'd'.repeat(64) }, async () => true));
   assert.equal(disclosures.length, 2);
+ });
+ test('native enrollment queued after consent cannot be dispatched for a replacement recording', async () => {
+  await controller.start(); const first = recording.sessionId!;
+  nativeSupported = true;
+  let enter!: () => void; let release!: () => void; let confirm!: () => void;
+  const entered = new Promise<void>(done => { enter = done; });
+  const held = new Promise<void>(done => { release = done; });
+  const confirmed = new Promise<void>(done => { confirm = done; });
+  onRefreshRequest = () => { onRefreshRequest = undefined; enter(); return held; };
+  const blocking = assert.rejects(workflow.enroll('codex', randomUUID(), W));
+  await entered;
+  const identity = { sourceSessionId: randomUUID(), workspaceId: W, sourceFileReference: 'codex-file:' + 'd'.repeat(64), createdAt: START };
+  const pending = workflow.enrollNative(identity, async () => { confirm(); return true; });
+  try {
+   await confirmed; await nextTurn();
+   recording.stop();
+   await controller.start();
+   assert.notEqual(recording.sessionId, first);
+   assert.equal(controller.view.state, 'active');
+   release();
+   await assert.rejects(pending, AssessmentApiError);
+   await blocking;
+   assert.equal(requests.includes('native_sources'), false);
+   assert.equal([...secrets.keys()].some(key => key.endsWith(identity.sourceSessionId)), false);
+  } finally { release(); await Promise.allSettled([pending, blocking]); }
  });
  test('native reader sends only future sanitized events into encrypted storage with durable protocol-2 approval', async () => {
   nativeSupported = true; await controller.start();

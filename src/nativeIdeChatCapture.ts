@@ -19,11 +19,11 @@ interface Capture {
 
 export class NativeIdeChatCapture {
 	private readonly captures = new Map<NativeIdeProvider, Capture>();
-	private readonly connecting = new Set<NativeIdeProvider>();
+	private readonly connecting = new Map<NativeIdeProvider, { recordingId: string }>();
+	private readonly batches = new Map<string, Promise<void>>();
 	private readonly listener: { dispose(): void };
 	private readonly timer: ReturnType<typeof setInterval>;
 	private generation = 0;
-	private batch?: Promise<void>;
 	private disposed = false;
 
 	constructor(private readonly recording: RecordingController, private readonly writer: ActivityWriter,
@@ -31,7 +31,7 @@ export class NativeIdeChatCapture {
 		private readonly notice: (provider: NativeIdeProvider, state: State) => void,
 		private readonly now: () => number = Date.now) {
 		this.listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => {},
-			stopped: () => this.captures.clear(), cancelled: () => this.captures.clear() });
+			stopped: id => this.clearRecording(id), cancelled: id => this.clearRecording(id) });
 		this.timer = setInterval(() => { void this.poll(); }, 1000);
 		this.timer.unref?.();
 	}
@@ -48,21 +48,24 @@ export class NativeIdeChatCapture {
 		if (!this.current(id, provider) || this.connecting.has(provider)) { return; }
 		const existing = this.captures.get(provider);
 		const reconnecting = existing?.chat.identity.sourceFileReference === identity.sourceFileReference;
-		this.connecting.add(provider);
+		const request = { recordingId: id };
+		this.connecting.set(provider, request);
+		const ownsRequest = () => this.connecting.get(provider) === request;
+		const current = () => ownsRequest() && this.current(id, provider);
 		this.notice(provider, 'initializing');
 		try {
 			let sinceMs = this.now();
 			if (!reconnecting) {
-				const consentedAt = await this.workflow.enrollNative(identity, confirm, provider);
+				const consentedAt = await this.workflow.enrollNative(identity, async detail => current() && await confirm(detail) && current(), provider);
+				if (!current()) { throw new Error('Chat permission ended'); }
 				if (!consentedAt) { this.notice(provider, 'declined'); return; }
-				if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
 				const consentTime = Date.parse(consentedAt);
 				if (!Number.isFinite(consentTime)) { throw new Error('Chat permission time is invalid'); }
 				sinceMs = Math.max(this.now(), consentTime);
 			}
 			// Verify the selected chat before announcing readiness, including on reconnect.
 			await (reconnecting ? existing.chat : chat).read(sinceMs);
-			if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
+			if (!current()) { throw new Error('Chat permission ended'); }
 			if (reconnecting) {
 				if (this.captures.get(provider) !== existing) { return; }
 				existing.failedReads = 0;
@@ -72,14 +75,25 @@ export class NativeIdeChatCapture {
 			}
 			this.notice(provider, 'ready');
 		} catch (error) {
-			if (this.disposed || this.recording.sessionId !== id) { return; }
+			if (!ownsRequest()) { return; }
 			if (reconnecting) {
 				this.readFailed(provider, existing, error);
 			} else {
 				const priorChatActive = existing && !existing.failedReads && this.captures.get(provider) === existing && this.current(id, provider);
 				this.notice(provider, priorChatActive ? 'selection_unavailable' : 'unavailable');
 			}
-		} finally { this.connecting.delete(provider); }
+		} finally {
+			if (this.connecting.get(provider) === request) { this.connecting.delete(provider); }
+		}
+	}
+
+	private clearRecording(id: string): void {
+		for (const [provider, capture] of this.captures) {
+			if (capture.recordingId === id) { this.captures.delete(provider); }
+		}
+		for (const [provider, request] of this.connecting) {
+			if (request.recordingId === id) { this.connecting.delete(provider); }
+		}
 	}
 
 	private current(id: string, provider: NativeIdeProvider): boolean {
@@ -87,13 +101,18 @@ export class NativeIdeChatCapture {
 	}
 
 	poll(): Promise<void> {
-		if (this.batch) { return this.batch; }
-		this.batch = this.captureBatch().finally(() => { this.batch = undefined; });
-		return this.batch;
+		const id = this.recording.sessionId;
+		if (!id || this.disposed) { return Promise.resolve(); }
+		const existing = this.batches.get(id);
+		if (existing) { return existing; }
+		const batch = this.captureBatch(id).finally(() => { this.batches.delete(id); });
+		this.batches.set(id, batch);
+		return batch;
 	}
 
-	private async captureBatch(): Promise<void> {
+	private async captureBatch(id: string): Promise<void> {
 		for (const [provider, capture] of this.captures) {
+			if (capture.recordingId !== id) { continue; }
 			const authorized = () => this.captures.get(provider) === capture && this.current(capture.recordingId, provider);
 			if (!authorized()) { this.interrupt(provider, capture); continue; }
 			let messages: NativeIdeMessage[];
@@ -151,12 +170,13 @@ export class NativeIdeChatCapture {
 			: createCopilotEvent({ ...event, payload: { ...payload, sourceRecord: { ...record, recordType: prompt ? 'copilot_turn' : 'copilot_message' } } }));
 	}
 
-	async flush(): Promise<void> { await this.batch; }
+	async flush(): Promise<void> { await Promise.all(this.batches.values()); }
 
 	dispose(): void {
 		this.disposed = true;
 		clearInterval(this.timer);
 		this.listener.dispose();
 		this.captures.clear();
+		this.connecting.clear();
 	}
 }

@@ -37,6 +37,7 @@ export class CursorCapture {
 	private state: CursorCaptureState = 'not_started';
 	private discovery?: CursorDiscoveryResult;
 	private startPromise?: Promise<boolean>;
+	private recordingId?: string;
 
 	constructor(
 		private readonly recording: RecordingController,
@@ -46,8 +47,8 @@ export class CursorCapture {
 		this.lifecycle = recording.addLifecycleListener({
 			prepare: async () => {},
 			started: (id) => { this.startPromise = this.onStarted(id); },
-			stopped: () => { void this.onStopped(); },
-			cancelled: () => { void this.onStopped(); }
+			stopped: id => { if (this.recordingId === id) { void this.onStopped(); } },
+			cancelled: id => { if (this.recordingId === id) { void this.onStopped(); } }
 		});
 	}
 
@@ -56,10 +57,8 @@ export class CursorCapture {
 	}
 
 	async waitForReady(): Promise<boolean> {
-		if (this.startPromise) {
-			return this.startPromise;
-		}
-		return this.state === 'ready';
+		const startup = this.startPromise;
+		return (!startup || await startup) && this.startPromise === startup && this.state === 'ready';
 	}
 
 	getDiscovery(): CursorDiscoveryResult | undefined {
@@ -79,6 +78,7 @@ export class CursorCapture {
 		if (!isCurrent()) {
 			return false;
 		}
+		this.recordingId = recordingId;
 
 		// Check if environment is Cursor
 		const appName = this.options.appName ?? (typeof process !== 'undefined' ? process.env.CURSOR_APP_NAME : undefined);
@@ -163,6 +163,9 @@ export class CursorCapture {
 	}
 
 	async onStopped(): Promise<void> {
+		this.recordingId = undefined;
+		this.startPromise = undefined;
+		this.discovery = undefined;
 		this.reader?.dispose();
 		this.reader = undefined;
 		this.parser?.dispose();

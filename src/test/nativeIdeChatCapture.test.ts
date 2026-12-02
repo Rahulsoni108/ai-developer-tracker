@@ -14,10 +14,115 @@ const workspaceId = 'a'.repeat(64);
 const start = Date.parse('2030-01-01T10:00:00.000Z');
 const line = (value: object) => JSON.stringify(value) + '\n';
 
+function deferred() {
+	let resolve!: () => void;
+	const promise = new Promise<void>(done => { resolve = done; });
+	return { promise, resolve };
+}
+
 suite('Native IDE chat capture', () => {
 	let temporary: string;
 	setup(async () => { temporary = await mkdtemp(join(await realpath(tmpdir()), 'assessment-native-ide-')); });
 	teardown(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+	test('a pending first read cannot block a new connection or replace it after Stop', async () => {
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		const notices: string[] = [];
+		const { promise: entered, resolve: enter } = deferred();
+		const { promise: release, resolve } = deferred();
+		const makeChat = (read: NativeIdeChat['read']): NativeIdeChat => {
+			const id = randomUUID();
+			return { provider: 'copilot', updatedAt: start,
+				identity: { sourceSessionId: id, workspaceId, sourceFileReference: 'copilot-file:' + id, createdAt: new Date(start).toISOString() },
+				read };
+		};
+		const old = makeChat(async () => { enter(); await release; return []; });
+		const fresh = makeChat(async () => []);
+		const capture = new NativeIdeChatCapture(recording, { write: async () => assert.fail(), flush: async () => {} },
+			{ permits: () => true, enrollNative: async () => new Date(start).toISOString() }, (_, state) => notices.push(state), () => start);
+		try {
+			await recording.start();
+			const previousId = recording.sessionId!;
+			const pending = capture.connect(previousId, old, async () => true);
+			await entered;
+			recording.stop();
+			assert.deepEqual(capture.getApprovals(previousId, 'copilot'), []);
+			await recording.start();
+			const currentId = recording.sessionId!;
+			await capture.connect(currentId, fresh, async () => true);
+			assert.deepEqual(capture.getApprovals(currentId, 'copilot'), [{ sourceSessionId: fresh.identity.sourceSessionId, workspaceId }]);
+			resolve();
+			await pending;
+			assert.deepEqual(notices, ['initializing', 'initializing', 'ready']);
+			assert.deepEqual(capture.getApprovals(currentId, 'copilot'), [{ sourceSessionId: fresh.identity.sourceSessionId, workspaceId }]);
+		} finally { resolve(); capture.dispose(); recording.dispose(); }
+	});
+
+	test('a delayed cancelled preparation cannot clear the next recording’s approved chat', async () => {
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		const { promise: entered, resolve: enter } = deferred();
+		const { promise: release, resolve } = deferred();
+		let preparations = 0;
+		const blocker = recording.addLifecycleListener({
+			prepare: async () => { if (++preparations === 1) { enter(); await release; } },
+			started: () => {}, stopped: () => {}, cancelled: () => {}
+		});
+		const sourceSessionId = randomUUID();
+		const chat: NativeIdeChat = { provider: 'cursor', updatedAt: start, read: async () => [],
+			identity: { sourceSessionId, workspaceId, sourceFileReference: 'cursor-file:' + 'b'.repeat(64), createdAt: new Date(start).toISOString() } };
+		const capture = new NativeIdeChatCapture(recording, { write: async () => assert.fail(), flush: async () => {} },
+			{ permits: () => true, enrollNative: async () => new Date(start).toISOString() }, () => {}, () => start);
+		try {
+			const previous = recording.start();
+			await entered;
+			recording.stop();
+			await recording.start();
+			const currentId = recording.sessionId!;
+			await capture.connect(currentId, chat, async () => true);
+			resolve();
+			await previous;
+			assert.deepEqual(capture.getApprovals(currentId, 'cursor'), [{ sourceSessionId, workspaceId }]);
+		} finally { resolve(); capture.dispose(); blocker.dispose(); recording.dispose(); }
+	});
+
+	test('the next recording can poll while a previous poll drains and the stale result writes nothing', async () => {
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		const { promise: entered, resolve: enter } = deferred();
+		const { promise: release, resolve } = deferred();
+		let now = start;
+		let reads = 0;
+		const chat = (name: string, read: NativeIdeChat['read']): NativeIdeChat => ({
+			provider: 'copilot', updatedAt: start, read,
+			identity: { sourceSessionId: name, workspaceId, sourceFileReference: 'copilot-file:' + name, createdAt: new Date(start).toISOString() }
+		});
+		const old = chat('old', async () => {
+			if (++reads === 1) { return []; }
+			enter();
+			await release;
+			return [{ id: 'old-prompt', text: 'Stale synthetic prompt', role: 'prompt', timestampMs: start + 1 }];
+		});
+		const fresh = chat('fresh', async () => [{ id: 'fresh-prompt', text: 'Current synthetic prompt', role: 'prompt', timestampMs: start + 2 }]);
+		const events: TrackerEvent[] = [];
+		const capture = new NativeIdeChatCapture(recording, { write: async event => { events.push(event); }, flush: async () => {} },
+			{ permits: () => true, enrollNative: async () => new Date(start).toISOString() }, () => {}, () => now);
+		let previousPoll: Promise<void> | undefined;
+		try {
+			await recording.start();
+			await capture.connect(recording.sessionId!, old, async () => true);
+			previousPoll = capture.poll();
+			await entered;
+			recording.stop();
+			await recording.start();
+			const id = recording.sessionId!;
+			await capture.connect(id, fresh, async () => true);
+			now = start + 3;
+			await capture.poll();
+			assert.deepEqual(events.map(event => [event.sessionId, event.sourceSessionId]), [[id, 'fresh']]);
+			resolve();
+			await previousPoll;
+			assert.equal(events.length, 1);
+		} finally { resolve(); await previousPoll; capture.dispose(); recording.dispose(); }
+	});
 
 	test('an approved Copilot chat recovers from a missing file without repeating events or confirmation', async () => {
 		const chatId = randomUUID();

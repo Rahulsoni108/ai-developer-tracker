@@ -185,6 +185,23 @@ suite('Cursor Capture Controller', () => {
 		} finally { capture.dispose(); recording.dispose(); }
 	});
 
+	test('stopping during the initial read leaves the Cursor reader stopped', async () => {
+		const recording = createRecording();
+		const states: CursorCaptureState[] = [];
+		const capture = new CursorCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, appName: 'Cursor', cursorUserDir,
+			onStateChange: state => states.push(state),
+			onDiagnostic: diagnostic => { if (diagnostic === 'poll_started') { recording.stop(); } }
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), false);
+			assert.deepEqual(states, ['initializing', 'stopped']);
+			assert.equal(capture.getReader(), undefined);
+			assert.equal(capture.getDiscovery(), undefined);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
+
 	test('transitions to interrupted if state.vscdb is missing', async () => {
 		const emptyProjectDir = join(testDir, 'empty-project');
 		await mkdir(emptyProjectDir, { recursive: true });

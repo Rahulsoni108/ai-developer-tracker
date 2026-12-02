@@ -193,6 +193,32 @@ suite('Copilot Capture Controller', () => {
 		} finally { capture.dispose(); recording.dispose(); }
 	});
 
+	test('a cancelled preparation cannot stop the replacement Copilot reader', async () => {
+		const recording = createRecording();
+		let enter!: () => void; let release!: () => void;
+		const entered = new Promise<void>(resolve => { enter = resolve; });
+		const held = new Promise<void>(resolve => { release = resolve; });
+		let prepares = 0;
+		const blocker = recording.addLifecycleListener({
+			prepare: async () => { if (++prepares === 1) { enter(); await held; } },
+			started: () => {}, stopped: () => {}, cancelled: () => {}
+		});
+		const capture = new CopilotCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, appName, workspaceStorageDir
+		});
+		try {
+			const previous = recording.start();
+			await entered;
+			recording.stop();
+			await recording.start();
+			assert.equal(await capture.waitForReady(), true);
+			release();
+			await previous;
+			assert.equal(await capture.waitForReady(), true);
+			assert.ok(capture.getReader());
+		} finally { release(); blocker.dispose(); capture.dispose(); recording.dispose(); }
+	});
+
 	test('transitions to interrupted if chatSessions directory is missing', async () => {
 		const recording = createRecording();
 		const writer = new MockWriter();
