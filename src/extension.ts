@@ -846,6 +846,10 @@ export async function activate(context: vscode.ExtensionContext) {
 			const name = DISCLOSURE_SOURCE_LABELS[provider];
 			if (state === 'initializing') { captureHealth.initializing(provider); return; }
 			if (state === 'declined') { captureHealth.cancelInitializing(provider); return; }
+			if (state === 'selection_unavailable') {
+				void vscode.window.showWarningMessage(`Could not read the selected ${name} chat. The previously connected chat is still active.`);
+				return;
+			}
 			if (state === 'ready') {
 				captureHealth.reconcile(provider, (activeNativeIde?.getApprovals(recording.sessionId ?? '', provider) ?? []).map(s => s.sourceSessionId));
 				void vscode.window.showInformationMessage(`${name} capture is ready. Send a new prompt in the selected chat.`);

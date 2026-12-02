@@ -74,7 +74,8 @@ export class CopilotCapture {
 	}
 
 	async onStarted(recordingId: string): Promise<boolean> {
-		if (this.disposed || !this.recording.isRecording || this.recording.sessionId !== recordingId) {
+		const isCurrent = () => !this.disposed && this.recording.isRecording && this.recording.sessionId === recordingId;
+		if (!isCurrent()) {
 			return false;
 		}
 
@@ -90,6 +91,7 @@ export class CopilotCapture {
 			codeUserDir: this.options.codeUserDir,
 			codeUserDirs: this.options.codeUserDirs
 		});
+		if (!isCurrent()) { return false; }
 		this.discovery = discovery;
 
 		if (discovery.status !== 'ready' || !discovery.chatSessionsDir) {
@@ -98,42 +100,50 @@ export class CopilotCapture {
 			return false;
 		}
 
-		// Create Parser
-		this.parser = new CopilotEventParser(this.writer, {
-			recordingSessionId: recordingId,
-			workspaceId,
-			sourceSessionId: discovery.workspaceId,
-			privacyFilter: this.options.privacyFilter,
-			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)
-		});
-
-		// Create Reader
-		this.reader = new CopilotChatReader({
+		const reader = new CopilotChatReader({
 			chatSessionsDir: discovery.chatSessionsDir,
 			startTimestampMs: Date.now(),
 			pollIntervalMs: this.options.pollIntervalMs ?? 1000,
 			onDiagnostic: (diag, details) => {
-				if (diag === 'directory_not_found') {
+				if (this.reader === reader && diag === 'directory_not_found') {
 					this.setState('interrupted');
 				}
 				this.options.onDiagnostic?.(diag, details);
 			}
 		});
 
-		// Start polling
-		this.reader.start(async (batch: CopilotReadBatch) => {
-			if (!this.parser || this.state !== 'ready') {
+		const first = await reader.readOnce();
+		if (!isCurrent() || !first.ok) {
+			reader.dispose();
+			if (isCurrent()) { this.setState('interrupted'); }
+			return false;
+		}
+		const parser = new CopilotEventParser(this.writer, {
+			recordingSessionId: recordingId,
+			workspaceId,
+			sourceSessionId: discovery.workspaceId,
+			privacyFilter: this.options.privacyFilter,
+			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)
+		});
+		this.reader = reader;
+		this.parser = parser;
+
+		const processBatch = async (batch: CopilotReadBatch) => {
+			if (!isCurrent() || this.reader !== reader || this.state !== 'ready') {
 				return;
 			}
 			for (const p of batch.prompts) {
-				await this.parser.handlePrompt(p);
+				await parser.handlePrompt(p);
 			}
 			for (const r of batch.responses) {
-				await this.parser.handleResponse(r);
+				await parser.handleResponse(r);
 			}
-		});
+		};
 
 		this.setState('ready');
+		await processBatch(first);
+		if (!isCurrent() || this.reader !== reader) { return false; }
+		reader.start(processBatch);
 		return true;
 	}
 

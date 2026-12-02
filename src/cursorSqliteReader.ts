@@ -42,6 +42,7 @@ export interface CursorGenerationRecord {
 }
 
 export interface CursorReadBatch {
+	ok: boolean;
 	prompts: CursorPromptRecord[];
 	generations: CursorGenerationRecord[];
 	latestTimestampMs: number;
@@ -92,8 +93,9 @@ export class CursorSqliteReader {
 	 * Perform a single read from state.vscdb and return newly discovered prompts and generations.
 	 */
 	async readOnce(): Promise<CursorReadBatch> {
+		const failed = { ok: false, prompts: [], generations: [], latestTimestampMs: this.options.startTimestampMs };
 		if (this.disposed) {
-			return { prompts: [], generations: [], latestTimestampMs: this.options.startTimestampMs };
+			return failed;
 		}
 
 		this.options.onDiagnostic?.('poll_started');
@@ -103,12 +105,13 @@ export class CursorSqliteReader {
 			const s = await stat(this.options.stateDbPath);
 			if (!s.isFile()) {
 				this.options.onDiagnostic?.('db_not_found');
-				return { prompts: [], generations: [], latestTimestampMs: this.options.startTimestampMs };
+				return failed;
 			}
 		} catch (err) {
 			this.options.onDiagnostic?.('db_not_found', err);
-			return { prompts: [], generations: [], latestTimestampMs: this.options.startTimestampMs };
+			return failed;
 		}
+		if (this.disposed) { return failed; }
 
 		let db: DatabaseSync | undefined;
 		try {
@@ -196,6 +199,7 @@ export class CursorSqliteReader {
 			this.options.onDiagnostic?.('poll_completed');
 
 			return {
+				ok: true,
 				prompts: newPrompts,
 				generations: newGenerations,
 				latestTimestampMs: latestTimestamp
@@ -207,7 +211,7 @@ export class CursorSqliteReader {
 			} else {
 				this.options.onDiagnostic?.('db_error', err);
 			}
-			return { prompts: [], generations: [], latestTimestampMs: this.options.startTimestampMs };
+			return failed;
 		} finally {
 			if (db) {
 				try {
@@ -220,13 +224,9 @@ export class CursorSqliteReader {
 	}
 
 	private queryItemTableValue(db: DatabaseSync, key: string): string | undefined {
-		try {
-			const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = ? LIMIT 1');
-			const row = stmt.get(key) as { value?: string } | undefined;
-			return row?.value;
-		} catch {
-			return undefined;
-		}
+		const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = ? LIMIT 1');
+		const row = stmt.get(key) as { value?: string } | undefined;
+		return row?.value;
 	}
 
 	/**

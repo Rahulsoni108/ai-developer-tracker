@@ -5,7 +5,7 @@ import type { ActivityWriter } from './jsonlWriter';
 import type { NativeIdeChat, NativeIdeMessage } from './nativeIdeChatSources';
 import type { RecordingController } from './recording';
 
-type State = 'initializing' | 'ready' | 'interrupted' | 'unavailable' | 'declined';
+type State = 'initializing' | 'ready' | 'interrupted' | 'unavailable' | 'selection_unavailable' | 'declined';
 interface Capture {
 	recordingId: string;
 	chat: NativeIdeChat;
@@ -45,24 +45,40 @@ export class NativeIdeChatCapture {
 		const { provider, identity } = chat;
 		if (!this.current(id, provider) || this.connecting.has(provider)) { return; }
 		const existing = this.captures.get(provider);
-		if (existing?.chat.identity.sourceFileReference === identity.sourceFileReference) {
-			this.notice(provider, 'ready'); return;
-		}
+		const reconnecting = existing?.chat.identity.sourceFileReference === identity.sourceFileReference;
 		this.connecting.add(provider);
 		this.notice(provider, 'initializing');
 		try {
-			const consentedAt = await this.workflow.enrollNative(identity, confirm, provider);
-			if (!consentedAt) { this.notice(provider, 'declined'); return; }
+			let sinceMs = this.now();
+			if (!reconnecting) {
+				const consentedAt = await this.workflow.enrollNative(identity, confirm, provider);
+				if (!consentedAt) { this.notice(provider, 'declined'); return; }
+				if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
+				const consentTime = Date.parse(consentedAt);
+				if (!Number.isFinite(consentTime)) { throw new Error('Chat permission time is invalid'); }
+				sinceMs = Math.max(this.now(), consentTime);
+			}
+			// Verify the selected chat before announcing readiness, including on reconnect.
+			await (reconnecting ? existing.chat : chat).read(sinceMs);
 			if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
-			const consentTime = Date.parse(consentedAt);
-			if (!Number.isFinite(consentTime)) { throw new Error('Chat permission time is invalid'); }
-			await chat.read(Math.max(this.now(), consentTime)); // Verify storage and identity before reporting ready.
-			if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
-			this.captures.set(provider, { recordingId: id, chat, sinceMs: Math.max(this.now(), consentTime),
-				generation: this.generation++, index: 0, seen: new Set() });
+			if (reconnecting) {
+				if (this.captures.get(provider) !== existing) { return; }
+			} else {
+				this.captures.set(provider, { recordingId: id, chat, sinceMs: Math.max(this.now(), sinceMs),
+					generation: this.generation++, index: 0, seen: new Set() });
+			}
 			this.notice(provider, 'ready');
 		} catch {
-			this.notice(provider, existing && this.captures.get(provider) === existing && this.current(id, provider) ? 'ready' : 'unavailable');
+			if (this.disposed || this.recording.sessionId !== id) { return; }
+			if (reconnecting) {
+				if (this.captures.get(provider) === existing) {
+					this.captures.delete(provider);
+					this.notice(provider, 'interrupted');
+				}
+			} else {
+				const priorChatActive = existing && this.captures.get(provider) === existing && this.current(id, provider);
+				this.notice(provider, priorChatActive ? 'selection_unavailable' : 'unavailable');
+			}
 		} finally { this.connecting.delete(provider); }
 	}
 

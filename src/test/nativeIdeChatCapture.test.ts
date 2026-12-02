@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { RecordingController } from '../recording';
 import { NativeIdeChatCapture } from '../nativeIdeChatCapture';
-import { cursorChats, copilotChats } from '../nativeIdeChatSources';
+import { cursorChats, copilotChats, type NativeIdeChat } from '../nativeIdeChatSources';
 import { validateEvent, type TrackerEvent } from '../eventSchema';
 
 const workspaceId = 'a'.repeat(64);
@@ -17,6 +17,59 @@ suite('Native IDE chat capture', () => {
 	let temporary: string;
 	setup(async () => { temporary = await mkdtemp(join(await realpath(tmpdir()), 'assessment-native-ide-')); });
 	teardown(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+	test('a saved Copilot chat must read successfully before reconnect is ready', async () => {
+		const id = randomUUID();
+		const path = join(temporary, id + '.jsonl');
+		await writeFile(path, line({ kind: 0, v: { version: 3, sessionId: id, creationDate: start - 10, requests: [] } }));
+		const [chat] = await copilotChats(temporary, workspaceId);
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		await recording.start();
+		const recordingId = recording.sessionId!;
+		const notices: string[] = [];
+		let approvals = 0;
+		const capture = new NativeIdeChatCapture(recording, { write: async () => assert.fail('Empty chat emitted an event'), flush: async () => {} },
+			{ permits: () => true, enrollNative: async (_, confirm) => {
+				approvals++;
+				return await confirm('Synthetic approval') ? new Date(start).toISOString() : undefined;
+			} }, (_, state) => notices.push(state), () => start);
+		try {
+			await capture.connect(recordingId, chat, async () => true);
+			assert.deepEqual(notices, ['initializing', 'ready']);
+			await writeFile(path, 'broken-log\n');
+			await capture.connect(recordingId, chat, async () => assert.fail('Existing consent should be reused'));
+			assert.equal(approvals, 1);
+			assert.deepEqual(notices, ['initializing', 'ready', 'initializing', 'interrupted']);
+			assert.deepEqual(capture.getApprovals(recordingId, 'copilot'), []);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
+
+	test('a failed selection never reports ready and preserves the previously connected chat', async () => {
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		await recording.start();
+		const id = recording.sessionId!;
+		const notices: string[] = [];
+		const capture = new NativeIdeChatCapture(recording, { write: async () => assert.fail('Empty chat emitted an event'), flush: async () => {} },
+			{ permits: () => true, enrollNative: async () => new Date(start).toISOString() },
+			(_, state) => notices.push(state), () => start);
+		const chat = (reader: NativeIdeChat['read']): NativeIdeChat => ({
+			provider: 'cursor', updatedAt: start,
+			identity: { sourceSessionId: randomUUID(), workspaceId, createdAt: new Date(start).toISOString(), sourceFileReference: 'cursor-file:' + randomUUID() },
+			read: reader
+		});
+		try {
+			const readable = chat(async () => []);
+			const unreadable = chat(async () => { throw new Error('Synthetic query failed'); });
+			await capture.connect(id, unreadable, async () => true);
+			assert.deepEqual(notices, ['initializing', 'unavailable']);
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), []);
+			await capture.connect(id, readable, async () => true);
+			assert.deepEqual(notices.slice(-2), ['initializing', 'ready']);
+			await capture.connect(id, unreadable, async () => true);
+			assert.deepEqual(notices.slice(-2), ['initializing', 'selection_unavailable']);
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), [{ sourceSessionId: readable.identity.sourceSessionId, workspaceId }]);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
 
 	test('Cursor ties prompts and real completed replies to the exact approved chat and stops on withdrawal', async () => {
 		const path = join(temporary, 'state.vscdb');

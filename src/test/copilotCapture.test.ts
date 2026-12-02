@@ -76,13 +76,15 @@ suite('Copilot Capture Controller', () => {
 		const recording = createRecording();
 		const writer = new MockWriter();
 		const states: CopilotCaptureState[] = [];
+		const startup: string[] = [];
 
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: workspaceDir,
 			approvedWorkspaceId: () => workspaceId,
 			codeUserDir,
 			pollIntervalMs: 25,
-			onStateChange: s => states.push(s)
+			onStateChange: s => { states.push(s); startup.push(s); },
+			onDiagnostic: diagnostic => startup.push(diagnostic)
 		});
 
 		assert.equal(capture.getState(), 'not_started');
@@ -91,6 +93,7 @@ suite('Copilot Capture Controller', () => {
 		await recording.start();
 		await capture.waitForReady();
 		assert.equal(capture.getState(), 'ready');
+		assert.deepEqual(startup.slice(0, 4), ['initializing', 'poll_started', 'poll_completed', 'ready']);
 		assert.ok(capture.getReader());
 		assert.ok(capture.getParser());
 
@@ -168,6 +171,23 @@ suite('Copilot Capture Controller', () => {
 			assert.equal(await capture.waitForReady(), false);
 			assert.equal(capture.getState(), 'unavailable');
 			assert.equal(capture.getDiscovery(), undefined);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
+
+	test('does not report ready when the initial Copilot session file cannot be read', async () => {
+		await mkdir(join(chatSessionsDir, 'broken.jsonl'));
+		const recording = createRecording();
+		const states: CopilotCaptureState[] = [];
+		const diagnostics: string[] = [];
+		const capture = new CopilotCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, codeUserDir,
+			onStateChange: state => states.push(state), onDiagnostic: diagnostic => diagnostics.push(diagnostic)
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), false);
+			assert.deepEqual(states, ['initializing', 'interrupted']);
+			assert.ok(diagnostics.includes('file_read_error'));
 		} finally { capture.dispose(); recording.dispose(); }
 	});
 

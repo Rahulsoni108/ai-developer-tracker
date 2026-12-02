@@ -44,9 +44,6 @@ suite('Cursor Capture Controller', () => {
 		stateDbPath = join(workspaceStorage, 'state.vscdb');
 		const db = new DatabaseSync(stateDbPath);
 		db.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
-		const insert = db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)');
-		insert.run('aiService.prompts', '[]');
-		insert.run('aiService.generations', '[]');
 		db.close();
 	});
 
@@ -101,8 +98,6 @@ suite('Cursor Capture Controller', () => {
 		assert.ok(capture.getReader());
 		assert.ok(capture.getParser());
 
-		// Let the reader establish a baseline before adding a prompt.
-		await new Promise(r => setTimeout(r, 50));
 		const db = new DatabaseSync(stateDbPath);
 		const update = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
 		update.run('aiService.prompts', JSON.stringify([{ text: 'Add an endpoint' }]));
@@ -167,6 +162,26 @@ suite('Cursor Capture Controller', () => {
 			assert.equal(await capture.waitForReady(), false);
 			assert.equal(capture.getState(), 'unavailable');
 			assert.equal(capture.getDiscovery(), undefined);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
+
+	test('does not report ready for a SQLite database without the required schema', async () => {
+		const db = new DatabaseSync(stateDbPath);
+		db.exec('DROP TABLE ItemTable');
+		db.close();
+		const recording = createRecording();
+		const states: CursorCaptureState[] = [];
+		const diagnostics: string[] = [];
+		const capture = new CursorCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, appName: 'Cursor', cursorUserDir,
+			onStateChange: state => states.push(state), onDiagnostic: diagnostic => diagnostics.push(diagnostic)
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), false);
+			assert.deepEqual(states, ['initializing', 'interrupted']);
+			assert.ok(diagnostics.includes('db_error'));
+			assert.ok(!diagnostics.includes('poll_completed'));
 		} finally { capture.dispose(); recording.dispose(); }
 	});
 

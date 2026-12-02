@@ -39,6 +39,7 @@ export interface CopilotResponseRecord {
 }
 
 export interface CopilotReadBatch {
+	ok: boolean;
 	prompts: CopilotPromptRecord[];
 	responses: CopilotResponseRecord[];
 	latestTimestampMs: number;
@@ -205,8 +206,9 @@ export class CopilotChatReader {
 	 * Performs a single read pass across all *.jsonl files in chatSessions directory.
 	 */
 	async readOnce(): Promise<CopilotReadBatch> {
+		const failed = { ok: false, prompts: [], responses: [], latestTimestampMs: 0 };
 		if (this.disposed) {
-			return { prompts: [], responses: [], latestTimestampMs: 0 };
+			return failed;
 		}
 
 		this.options.onDiagnostic?.('poll_started');
@@ -215,21 +217,27 @@ export class CopilotChatReader {
 			files = await readdir(this.options.chatSessionsDir);
 		} catch (error) {
 			this.options.onDiagnostic?.('directory_not_found', error);
-			return { prompts: [], responses: [], latestTimestampMs: 0 };
+			return failed;
 		}
 
 		const jsonlFiles = files.filter(f => f.endsWith('.jsonl'));
 		const newPrompts: CopilotPromptRecord[] = [];
 		const newResponses: CopilotResponseRecord[] = [];
 		let latestTimestamp = 0;
+		let ok = true;
 
 		for (const filename of jsonlFiles) {
+			if (this.disposed) { return failed; }
 			const fullPath = join(this.options.chatSessionsDir, filename);
 
 			let fileStat;
 			try {
 				fileStat = await stat(fullPath);
-			} catch {
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+					ok = false;
+					this.options.onDiagnostic?.('file_read_error', error);
+				}
 				continue;
 			}
 
@@ -257,12 +265,14 @@ export class CopilotChatReader {
 					}
 				}
 			} catch (error) {
+				ok = false;
 				this.options.onDiagnostic?.('file_read_error', error);
 			}
 		}
 
-		this.options.onDiagnostic?.('poll_completed');
+		if (ok) { this.options.onDiagnostic?.('poll_completed'); }
 		return {
+			ok,
 			prompts: newPrompts,
 			responses: newResponses,
 			latestTimestampMs: latestTimestamp
