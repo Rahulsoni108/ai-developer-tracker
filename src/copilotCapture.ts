@@ -1,6 +1,6 @@
 import type { RecordingController } from './recording';
 import type { ActivityWriter } from './jsonlWriter';
-import { discoverCopilotWorkspace, type CopilotDiscoveryResult } from './copilotDiscovery';
+import { discoverCopilotWorkspace, type CopilotDiscoveryOptions, type CopilotDiscoveryResult } from './copilotDiscovery';
 import { CopilotChatReader, type CopilotReadBatch } from './copilotChatReader';
 import { CopilotEventParser } from './copilotEventParser';
 import { PrivacyFilter } from './privacyFilter';
@@ -13,11 +13,9 @@ export type CopilotCaptureState =
 	| 'unavailable'
 	| 'stopped';
 
-export interface CopilotCaptureOptions {
+export interface CopilotCaptureOptions extends CopilotDiscoveryOptions {
 	workspacePath: string;
 	approvedWorkspaceId: () => string | undefined;
-	codeUserDir?: string;
-	codeUserDirs?: string[];
 	pollIntervalMs?: number;
 	privacyFilter?: PrivacyFilter;
 	onDiagnostic?: (diagnostic: string, details?: unknown) => void;
@@ -87,15 +85,12 @@ export class CopilotCapture {
 		}
 		this.setState('initializing');
 
-		const discovery = await discoverCopilotWorkspace(this.options.workspacePath, {
-			codeUserDir: this.options.codeUserDir,
-			codeUserDirs: this.options.codeUserDirs
-		});
+		const discovery = await discoverCopilotWorkspace(this.options.workspacePath, this.options);
 		if (!isCurrent()) { return false; }
 		this.discovery = discovery;
 
-		if (discovery.status !== 'ready' || !discovery.chatSessionsDir) {
-			this.setState(discovery.status === 'storage_dir_missing' ? 'unavailable' : 'interrupted');
+		if (discovery.status !== 'ready') {
+			this.setState(discovery.status === 'chat_sessions_missing' ? 'interrupted' : 'unavailable');
 			this.options.onDiagnostic?.('discovery_failed', discovery);
 			return false;
 		}

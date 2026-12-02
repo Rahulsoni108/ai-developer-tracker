@@ -6,6 +6,7 @@ import { NativeIdeChatCapture } from './nativeIdeChatCapture';
 import { copilotChats, cursorChats, type NativeIdeChat } from './nativeIdeChatSources';
 import type { NativeIdeProvider } from './assessmentNativeSession';
 import { isCursorEnvironment } from './cursorDiscovery';
+import { discoverCopilotWorkspace, isCopilotHost } from './copilotDiscovery';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
 import { execFile } from 'node:child_process';
@@ -97,7 +98,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			|| vscode.workspace.workspaceFolders?.length !== 1 || vscode.workspace.workspaceFolders[0].uri.scheme !== 'file'
 			|| !workspaceStore || basename(dirname(workspaceStore)) !== 'workspaceStorage' || !/^[a-f0-9]{32}$/.test(basename(workspaceStore))) { return []; }
 		if (isCursorEnvironment(vscode.env.appName)) { return profileStore && basename(profileStore) === 'globalStorage' ? ['cursor'] : []; }
-		return /^Visual Studio Code(?: - Insiders)?$/i.test(vscode.env.appName) ? ['copilot'] : [];
+		return isCopilotHost(vscode.env.appName) ? ['copilot'] : [];
 	};
 	const diagnosticsDirectory = vscode.Uri.joinPath(queueStorageUri, 'diagnostics');
 	const undefinedPublisherDir = join(dirname(queueStorageUri.fsPath), 'undefined_publisher.ai-developer-tracker');
@@ -297,9 +298,20 @@ export async function activate(context: vscode.ExtensionContext) {
 					const workspaceId = createHash('sha256').update(folders[0].uri.toString()).digest('hex');
 					let chats: NativeIdeChat[];
 					try {
-						chats = nativeProvider === 'cursor'
-							? await cursorChats(join(profileStore!, 'state.vscdb'), basename(workspaceStore!), workspaceId)
-							: await copilotChats(join(workspaceStore!, 'chatSessions'), workspaceId);
+						if (nativeProvider === 'cursor') {
+							chats = await cursorChats(join(profileStore!, 'state.vscdb'), basename(workspaceStore!), workspaceId);
+						} else {
+							const store = await discoverCopilotWorkspace(folders[0].uri.fsPath, { appName: vscode.env.appName, workspaceStorageDir: workspaceStore });
+							if (recording.sessionId !== id) { return; }
+							if (store.status === 'ready') {
+								chats = await copilotChats(store.chatSessionsDir, workspaceId);
+							} else if (store.status === 'chat_sessions_missing') {
+								chats = [];
+							} else {
+								void vscode.window.showWarningMessage('Could not verify the Copilot chat store for this VS Code window. Reopen the assessment folder in this window and try again.');
+								return;
+							}
+						}
 					} catch { chats = []; }
 					if (!chats.length) {
 						void vscode.window.showWarningMessage(`No saved ${provider} chats found for this folder. Open your assessment chat in this IDE, wait for it to save, then try Connect Current AI Chat again.`);

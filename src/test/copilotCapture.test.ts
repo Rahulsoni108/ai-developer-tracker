@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,7 +14,9 @@ suite('Copilot Capture Controller', () => {
 	let testDir: string;
 	let workspaceDir: string;
 	let workspaceId: string;
-	let codeUserDir: string;
+	const appName = 'Visual Studio Code';
+	const storageId = 'c'.repeat(32);
+	let workspaceStorageDir: string;
 	let chatSessionsDir: string;
 
 	class MockWriter implements ActivityWriter {
@@ -26,20 +28,18 @@ suite('Copilot Capture Controller', () => {
 	}
 
 	setup(async () => {
-		testDir = join(tmpdir(), `copilot-capture-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		testDir = join(await realpath(tmpdir()), `copilot-capture-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		workspaceDir = join(testDir, 'candidate-copilot-project');
 		workspaceId = createHash('sha256').update(pathToFileURL(workspaceDir).href).digest('hex');
-		codeUserDir = join(testDir, 'Code', 'User');
-
-		const workspaceStorage = join(codeUserDir, 'workspaceStorage', 'hash-test-copilot');
-		chatSessionsDir = join(workspaceStorage, 'chatSessions');
+		workspaceStorageDir = join(testDir, 'Code', 'User', 'workspaceStorage', storageId);
+		chatSessionsDir = join(workspaceStorageDir, 'chatSessions');
 
 		await mkdir(workspaceDir, { recursive: true });
 		await mkdir(chatSessionsDir, { recursive: true });
 
 		await writeFile(
-			join(workspaceStorage, 'workspace.json'),
-			JSON.stringify({ folder: `file://${workspaceDir}` })
+			join(workspaceStorageDir, 'workspace.json'),
+			JSON.stringify({ folder: pathToFileURL(workspaceDir).href })
 		);
 	});
 
@@ -54,7 +54,7 @@ suite('Copilot Capture Controller', () => {
 	const createRecording = () =>
 		new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => true);
 
-	test('transitions to unavailable when Code workspaceStorage does not exist', async () => {
+	test('transitions to unavailable when the window does not provide a workspace store', async () => {
 		const recording = createRecording();
 		const writer = new MockWriter();
 		const states: CopilotCaptureState[] = [];
@@ -62,7 +62,7 @@ suite('Copilot Capture Controller', () => {
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: workspaceDir,
 			approvedWorkspaceId: () => workspaceId,
-			codeUserDir: join(testDir, 'nonexistent-user'),
+			appName,
 			onStateChange: s => states.push(s)
 		});
 
@@ -81,7 +81,7 @@ suite('Copilot Capture Controller', () => {
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: workspaceDir,
 			approvedWorkspaceId: () => workspaceId,
-			codeUserDir,
+			appName, workspaceStorageDir,
 			pollIntervalMs: 25,
 			onStateChange: s => { states.push(s); startup.push(s); },
 			onDiagnostic: diagnostic => startup.push(diagnostic)
@@ -143,12 +143,14 @@ suite('Copilot Capture Controller', () => {
 				confirmedCopilotSessions: [{ sourceSessionId: 'live-session', workspaceId }], copilotContentConsent: true
 			}) });
 		try {
-			assert.equal(capture.getDiscovery()?.workspaceId, 'hash-test-copilot');
+			const discovery = capture.getDiscovery();
+			assert.equal(discovery?.status, 'ready');
+			assert.equal(discovery.workspaceId, storageId);
 			for (const event of writer.written) {
 				assert.equal(event.workspaceId, workspaceId);
 				await persistence.write(event);
 			}
-			await assert.rejects(persistence.write({ ...writer.written[0], eventId: randomUUID(), workspaceId: 'hash-test-copilot' }));
+			await assert.rejects(persistence.write({ ...writer.written[0], eventId: randomUUID(), workspaceId: storageId }));
 			assert.deepEqual(approvedEvents, writer.written);
 		} finally { await persistence.close(); }
 
@@ -164,7 +166,7 @@ suite('Copilot Capture Controller', () => {
 		const capture = new CopilotCapture(recording, new MockWriter(), {
 			workspacePath: workspaceDir,
 			approvedWorkspaceId: () => undefined,
-			codeUserDir
+			appName, workspaceStorageDir
 		});
 		try {
 			await recording.start();
@@ -180,7 +182,7 @@ suite('Copilot Capture Controller', () => {
 		const states: CopilotCaptureState[] = [];
 		const diagnostics: string[] = [];
 		const capture = new CopilotCapture(recording, new MockWriter(), {
-			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, codeUserDir,
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, appName, workspaceStorageDir,
 			onStateChange: state => states.push(state), onDiagnostic: diagnostic => diagnostics.push(diagnostic)
 		});
 		try {
@@ -197,16 +199,16 @@ suite('Copilot Capture Controller', () => {
 		const states: CopilotCaptureState[] = [];
 
 		// Create workspaceStorage without chatSessions
-		const altStorage = join(codeUserDir, 'workspaceStorage', 'no-chat-sessions');
+		const altStorage = join(testDir, 'Code', 'User', 'workspaceStorage', 'd'.repeat(32));
 		const altWorkspace = join(testDir, 'alt-project');
 		await mkdir(altWorkspace, { recursive: true });
 		await mkdir(altStorage, { recursive: true });
-		await writeFile(join(altStorage, 'workspace.json'), JSON.stringify({ folder: altWorkspace }));
+		await writeFile(join(altStorage, 'workspace.json'), JSON.stringify({ folder: pathToFileURL(altWorkspace).href }));
 
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: altWorkspace,
 			approvedWorkspaceId: () => workspaceId,
-			codeUserDir,
+			appName, workspaceStorageDir: altStorage,
 			onStateChange: s => states.push(s)
 		});
 
