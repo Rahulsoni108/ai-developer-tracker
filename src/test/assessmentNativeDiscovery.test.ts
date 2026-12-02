@@ -31,12 +31,21 @@ function makeCandidate(overrides: Partial<CodexSessionRegistration> = {}): Codex
 	};
 }
 
-/** Build a mock connector that records calls and resolves successfully by default */
-function makeConnector(connected = true, resolvePathFn?: (id: string) => string | undefined, supportsNative = true): AssessmentNativeDiscoveryConnector & { calls: string[] } {
+const fullNotice = 'Verified session scope includes local capture, upload, recruiter review and external evaluation.';
+
+/** Simulate enrollment after the connector receives explicit consent. */
+function makeConnector(connected = true, resolvePathFn?: (id: string) => string | undefined, supportsNative = true): AssessmentNativeDiscoveryConnector & { calls: string[]; enrollments: string[] } {
 	const calls: string[] = [];
+	const enrollments: string[] = [];
 	return {
 		calls,
-		connect: async (filePath) => { calls.push(filePath); return connected; },
+		enrollments,
+		connect: async (filePath, _directory, _workspaces, confirm) => {
+			calls.push(filePath);
+			if (!await confirm(fullNotice) || !connected) { return false; }
+			enrollments.push(filePath);
+			return true;
+		},
 		sessionsDirectory: () => '/tmp/sessions',
 		workspaces: () => [{ workspaceId: 'ws-1', path: '/tmp/ws' }],
 		resolvePath: resolvePathFn,
@@ -62,9 +71,12 @@ suite('AssessmentNativeDiscovery', function () {
 	let pickerResponse: NativeSessionPickItem | undefined;
 	let notifyCalls: { message: string; actions: string[] }[];
 	let pickerCalls: NativeSessionPickItem[][];
+	let shownNotices: string[];
+	const accept = async (notice: string) => { shownNotices.push(notice); return true; };
 
-	function makeDiscovery(customConnector?: typeof connector) {
-		return new AssessmentNativeDiscovery(recording, customConnector ?? connector, {
+	function makeDiscovery(customConnector = connector, confirm = accept) {
+		return new AssessmentNativeDiscovery(recording, customConnector, {
+			confirm,
 			notification: async (message, ...actions) => {
 				notifyCalls.push({ message, actions });
 				return notifyResponses.shift();
@@ -83,6 +95,7 @@ suite('AssessmentNativeDiscovery', function () {
 		pickerResponse = undefined;
 		notifyCalls = [];
 		pickerCalls = [];
+		shownNotices = [];
 		await recording.start();
 	});
 
@@ -95,7 +108,7 @@ suite('AssessmentNativeDiscovery', function () {
 		recording.stop();
 		const discovery = makeDiscovery();
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId ?? 'none' });
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		discovery.notify([candidate]);
 		await new Promise(resolve => setTimeout(resolve, 50));
 		assert.equal(notifyCalls.length, 0);
@@ -105,7 +118,7 @@ suite('AssessmentNativeDiscovery', function () {
 	// --- Test 2: no-op when no candidates ---
 	test('notify does nothing with empty candidates', async () => {
 		const discovery = makeDiscovery();
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		discovery.notify([]);
 		await new Promise(resolve => setTimeout(resolve, 50));
 		assert.equal(notifyCalls.length, 0);
@@ -121,21 +134,23 @@ suite('AssessmentNativeDiscovery', function () {
 		await until(() => notifyCalls.length >= 1);
 		assert.equal(notifyCalls.length, 1);
 		assert.ok(notifyCalls[0].message.includes('Codex session detected'));
-		assert.ok(notifyCalls[0].actions.includes('Connect & Allow'));
+		assert.ok(notifyCalls[0].actions.includes('Review Permissions'));
 		assert.ok(notifyCalls[0].actions.includes('Not Now'));
 		assert.ok(notifyCalls[0].actions.includes("Don't Ask Again For This Assessment"));
 		discovery.dispose();
 	});
 
-	// --- Test 4: "Connect & Allow" calls connector.connect ---
-	test('"Connect & Allow" calls connector.connect with the resolved path', async () => {
+	// --- Test 4: "Review Permissions" calls connector.connect ---
+	test('"Review Permissions" opens full consent for the resolved session before enrollment', async () => {
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		const discovery = makeDiscovery();
 		discovery.notify([candidate]);
-		await until(() => connector.calls.length >= 1, 4000);
+		await until(() => connector.enrollments.length >= 1, 4000);
 		assert.equal(connector.calls.length, 1);
 		assert.ok(typeof connector.calls[0] === 'string' && connector.calls[0].length > 0);
+		assert.deepEqual(shownNotices, [fullNotice]);
+		assert.deepEqual(connector.enrollments, connector.calls);
 		discovery.dispose();
 	});
 
@@ -149,7 +164,7 @@ suite('AssessmentNativeDiscovery', function () {
 		await new Promise(resolve => setTimeout(resolve, 100));
 		assert.equal(connector.calls.length, 0);
 		// Second notify with same candidate should be suppressed
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		discovery.notify([candidate]);
 		await new Promise(resolve => setTimeout(resolve, 100));
 		assert.equal(notifyCalls.length, 1); // no new dialog
@@ -167,7 +182,7 @@ suite('AssessmentNativeDiscovery', function () {
 		assert.equal(discovery.isQuieted(recording.sessionId!), true);
 		// A new candidate should be silently ignored
 		const candidate2 = makeCandidate({ recordingSessionId: recording.sessionId! });
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		discovery.notify([candidate2]);
 		await new Promise(resolve => setTimeout(resolve, 100));
 		assert.equal(notifyCalls.length, 1);
@@ -191,7 +206,7 @@ suite('AssessmentNativeDiscovery', function () {
 	});
 
 	// --- Test 8: QuickPick pick result calls connect ---
-	test('QuickPick selection calls connector.connect', async () => {
+	test('QuickPick selection opens full consent for that exact session before enrollment', async () => {
 		const candidates = [
 			makeCandidate({ recordingSessionId: recording.sessionId! }),
 			makeCandidate({ recordingSessionId: recording.sessionId! })
@@ -205,9 +220,45 @@ suite('AssessmentNativeDiscovery', function () {
 			resolvedPath: '/tmp/sessions/picked-exact.jsonl'
 		};
 		discovery.notify(candidates);
-		await until(() => connector.calls.length >= 1, 4000);
+		await until(() => connector.enrollments.length >= 1, 4000);
 		assert.equal(connector.calls.length, 1);
 		assert.equal(connector.calls[0], '/tmp/sessions/picked-exact.jsonl');
+		assert.deepEqual(shownNotices, [fullNotice]);
+		assert.deepEqual(connector.enrollments, connector.calls);
+		discovery.dispose();
+	});
+
+	for (const candidateCount of [1, 2]) {
+		test(`cancelling full consent blocks enrollment with ${candidateCount} detected session(s)`, async () => {
+			const candidates = Array.from({ length: candidateCount }, () => makeCandidate({ recordingSessionId: recording.sessionId! }));
+			const discovery = makeDiscovery(connector, async notice => { shownNotices.push(notice); return false; });
+			notifyResponses.push('Review Permissions');
+			pickerResponse = discovery.buildPickItems(candidates, '/tmp/sessions')[0];
+			discovery.notify(candidates);
+			await until(() => shownNotices.length === 1);
+			assert.deepEqual(shownNotices, [fullNotice]);
+			assert.equal(connector.calls.length, 1);
+			assert.equal(connector.enrollments.length, 0);
+
+			const originalPromptCount = notifyCalls.length;
+			discovery.notify([candidates[0]]);
+			await new Promise(resolve => setTimeout(resolve, 50));
+			assert.equal(notifyCalls.length, originalPromptCount);
+			discovery.dispose();
+		});
+	}
+
+	test('stopping the assessment while full consent is open blocks enrollment', async () => {
+		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
+		const discovery = makeDiscovery(connector, async notice => {
+			shownNotices.push(notice);
+			recording.stop();
+			return true;
+		});
+		notifyResponses.push('Review Permissions');
+		discovery.notify([candidate]);
+		await until(() => shownNotices.length === 1);
+		assert.equal(connector.enrollments.length, 0);
 		discovery.dispose();
 	});
 
@@ -265,8 +316,9 @@ suite('AssessmentNativeDiscovery', function () {
 			workspaces: () => []
 		};
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
-		notifyResponses.push('Connect & Allow', 'Connect & Allow');
+		notifyResponses.push('Review Permissions', 'Review Permissions');
 		const discovery = new AssessmentNativeDiscovery(recording, slowConnector, {
+			confirm: accept,
 			notification: async (message, ...actions) => {
 				notifyCalls.push({ message, actions });
 				return notifyResponses.shift();
@@ -288,9 +340,10 @@ suite('AssessmentNativeDiscovery', function () {
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
 		// Notification resolves after recording stops
 		const discovery = new AssessmentNativeDiscovery(recording, connector, {
+			confirm: accept,
 			notification: async () => {
 				recording.stop(); // stop before returning response
-				return 'Connect & Allow';
+				return 'Review Permissions';
 			}
 		});
 		discovery.notify([candidate]);
@@ -334,7 +387,7 @@ suite('AssessmentNativeDiscovery', function () {
 	test('uses connector.resolvePath when provided to resolve candidate file', async () => {
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
 		const customConnector = makeConnector(true, id => id === candidate.sourceFileId ? '/custom/exact/path.jsonl' : undefined);
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		const discovery = makeDiscovery(customConnector);
 		discovery.notify([candidate]);
 		await until(() => customConnector.calls.length >= 1, 4000);
@@ -376,8 +429,9 @@ suite('AssessmentNativeDiscovery', function () {
 	test('emits diagnostics for prompt display, consent actions, and suppression reasons', async () => {
 		const diagnostics: AssessmentNativeDiagnostic[] = [];
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
-		notifyResponses.push('Connect & Allow');
+		notifyResponses.push('Review Permissions');
 		const discovery = new AssessmentNativeDiscovery(recording, connector, {
+			confirm: accept,
 			notification: async (message, ...actions) => {
 				notifyCalls.push({ message, actions });
 				return notifyResponses.shift();
@@ -388,7 +442,7 @@ suite('AssessmentNativeDiscovery', function () {
 		discovery.notify([candidate]);
 		await until(() => connector.calls.length >= 1, 4000);
 		assert.ok(diagnostics.includes('prompt_shown'));
-		assert.ok(diagnostics.includes('connect_selected'));
+		assert.ok(diagnostics.includes('review_selected'));
 		assert.ok(diagnostics.includes('connect_ready'));
 
 		// Test not_recording suppression diagnostic
@@ -406,6 +460,7 @@ suite('AssessmentNativeDiscovery', function () {
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
 		const unsupportedConnector = makeConnector(true, undefined, false);
 		const discovery = new AssessmentNativeDiscovery(recording, unsupportedConnector, {
+			confirm: accept,
 			onDiagnostic: diag => diagnostics.push(diag)
 		});
 
@@ -420,6 +475,7 @@ suite('AssessmentNativeDiscovery', function () {
 		const diagnostics: AssessmentNativeDiagnostic[] = [];
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });
 		const discovery = new AssessmentNativeDiscovery(recording, connector, {
+			confirm: accept,
 			notification: async () => {
 				throw new Error('Simulated VS Code window notification failure');
 			},

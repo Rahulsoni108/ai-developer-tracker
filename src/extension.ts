@@ -272,6 +272,10 @@ export async function activate(context: vscode.ExtensionContext) {
 			aiCaptureStatus.tooltip = describeAiCaptureHealth(view);
 			if (view.state === 'stopped' || activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) { aiCaptureStatus.show(); } else { aiCaptureStatus.hide(); }
 		}, () => { void vscode.window.showWarningMessage('No AI prompt or response events have been captured in this assessment recording. Use Show Assessment AI Capture Status or Connect Current AI Chat to check availability. Successful provider replies and assessment submission do not prove AI capture.'); });
+	const confirmNativeCodex = async (detail: string): Promise<boolean> => {
+		const action = 'Confirm & Connect This Session';
+		return await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, action) === action;
+	};
 	context.subscriptions.push(aiCaptureStatus, captureHealth,
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => { const view = captureHealth.view; void vscode.window.showInformationMessage(describeAiCaptureHealth(view)); return view; }),
 		vscode.commands.registerCommand(CONNECT_AI_CHAT_COMMAND, async () => {
@@ -356,8 +360,7 @@ export async function activate(context: vscode.ExtensionContext) {
 					filePath = selected[0].fsPath;
 				}
 				await activeNativeCodex.connect(filePath, directory, tracker.getApprovedFolders().map(folder => ({ path: folder.uri.fsPath,
-					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), async detail =>
-					await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, 'Confirm & Connect This Session') === 'Confirm & Connect This Session');
+					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), confirmNativeCodex);
 			} catch { void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace. No unrelated conversation content was imported.'); }
 		}));
 	const captureHealthPoll = setInterval(() => {
@@ -888,10 +891,11 @@ export async function activate(context: vscode.ExtensionContext) {
 				return supported;
 			}
 		}, {
+			confirm: confirmNativeCodex,
 			onDiagnostic: diag => {
 				const messages: Record<string, string> = {
 					prompt_shown: 'Native session notification shown to candidate.',
-					connect_selected: 'Native session notification: candidate selected Connect & Allow.',
+					review_selected: 'Native session notification: candidate chose to review permissions.',
 					not_now_selected: 'Native session notification: candidate selected Not Now.',
 					quiet_selected: 'Native session notification: candidate selected Don\'t Ask Again for this assessment.',
 					prompt_dismissed: 'Native session notification: candidate dismissed prompt.',
