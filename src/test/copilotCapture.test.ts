@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -208,7 +208,7 @@ suite('Copilot Capture Controller', () => {
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: altWorkspace,
 			approvedWorkspaceId: () => workspaceId,
-			appName, workspaceStorageDir: altStorage,
+			appName, workspaceStorageDir: altStorage, pollIntervalMs: 20,
 			onStateChange: s => states.push(s)
 		});
 
@@ -217,5 +217,32 @@ suite('Copilot Capture Controller', () => {
 		assert.equal(capture.getState(), 'interrupted');
 
 		capture.dispose();
+	});
+
+	test('an empty successful poll restores readiness after a temporary directory error', async () => {
+		const recording = createRecording();
+		const states: CopilotCaptureState[] = [];
+		let onInterrupted!: () => void;
+		let onRecovered!: () => void;
+		const interrupted = new Promise<void>(resolve => { onInterrupted = resolve; });
+		const recovered = new Promise<void>(resolve => { onRecovered = resolve; });
+		const capture = new CopilotCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir, approvedWorkspaceId: () => workspaceId, appName, workspaceStorageDir, pollIntervalMs: 50,
+			onStateChange: state => {
+				if (state === 'ready' && states.at(-1) === 'interrupted') { onRecovered(); }
+				states.push(state);
+				if (state === 'interrupted') { onInterrupted(); }
+			}
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), true);
+			const moved = chatSessionsDir + '-moved';
+			await rename(chatSessionsDir, moved);
+			await interrupted;
+			await rename(moved, chatSessionsDir);
+			await recovered;
+			assert.deepEqual(states, ['initializing', 'ready', 'interrupted', 'ready']);
+		} finally { capture.dispose(); recording.dispose(); }
 	});
 });

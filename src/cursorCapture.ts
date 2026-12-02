@@ -3,6 +3,7 @@ import type { ActivityWriter } from './jsonlWriter';
 import { discoverCursorWorkspace, isCursorEnvironment, type CursorDiscoveryResult } from './cursorDiscovery';
 import { CursorSqliteReader, type CursorReadBatch } from './cursorSqliteReader';
 import { CursorEventParser } from './cursorEventParser';
+import { IDE_RETRY_LIMIT, isRetryableIdeReadError } from './ideCaptureRetry';
 import { PrivacyFilter } from './privacyFilter';
 
 export type CursorCaptureState =
@@ -92,6 +93,7 @@ export class CursorCapture {
 			this.options.onDiagnostic?.('workspace_not_approved');
 			return false;
 		}
+		const authorized = () => isCurrent() && this.options.approvedWorkspaceId() === workspaceId;
 		this.setState('initializing');
 
 		const discovery = await discoverCursorWorkspace(this.options.workspacePath, {
@@ -99,7 +101,7 @@ export class CursorCapture {
 			cursorUserDir: this.options.cursorUserDir,
 			requireCursorApp: this.options.appName !== undefined
 		});
-		if (!isCurrent()) { return false; }
+		if (!authorized()) { return false; }
 		this.discovery = discovery;
 
 		if (discovery.status !== 'ready' || !discovery.stateDbPath) {
@@ -108,20 +110,25 @@ export class CursorCapture {
 			return false;
 		}
 
+		let failures = 0;
 		const reader = new CursorSqliteReader({
 			stateDbPath: discovery.stateDbPath,
 			startTimestampMs: Date.now(),
 			pollIntervalMs: this.options.pollIntervalMs ?? 1000,
 			onDiagnostic: (diag, details) => {
-				if (this.reader === reader && (diag === 'db_not_found' || diag === 'db_error')) {
-					this.setState('interrupted');
+				if (this.reader === reader && authorized()) {
+					if (diag === 'poll_completed') { failures = 0; this.setState('ready'); }
+					if (diag === 'db_not_found' || diag === 'db_busy' || diag === 'db_error') {
+						this.setState('interrupted');
+						if (!isRetryableIdeReadError(details) || ++failures > IDE_RETRY_LIMIT) { reader.stopPolling(); }
+					}
 				}
 				this.options.onDiagnostic?.(diag, details);
 			}
 		});
 
 		const first = await reader.readOnce();
-		if (!isCurrent() || !first.ok) {
+		if (!authorized() || !first.ok) {
 			reader.dispose();
 			if (isCurrent()) { this.setState('interrupted'); }
 			return false;
@@ -137,7 +144,7 @@ export class CursorCapture {
 		this.parser = parser;
 
 		const processBatch = async (batch: CursorReadBatch) => {
-			if (!isCurrent() || this.reader !== reader || this.state !== 'ready') {
+			if (!authorized() || this.reader !== reader || this.state !== 'ready') {
 				return;
 			}
 			for (const p of batch.prompts) {
@@ -150,8 +157,8 @@ export class CursorCapture {
 
 		this.setState('ready');
 		await processBatch(first);
-		if (!isCurrent() || this.reader !== reader) { return false; }
-		reader.startPolling(processBatch);
+		if (!authorized() || this.reader !== reader) { return false; }
+		reader.startPolling(processBatch, authorized);
 		return true;
 	}
 

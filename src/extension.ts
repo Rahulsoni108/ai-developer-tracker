@@ -7,6 +7,7 @@ import { copilotChats, cursorChats, type NativeIdeChat } from './nativeIdeChatSo
 import type { NativeIdeProvider } from './assessmentNativeSession';
 import { isCursorEnvironment } from './cursorDiscovery';
 import { discoverCopilotWorkspace, isCopilotHost } from './copilotDiscovery';
+import { isRetryableIdeReadError, retryIdeDiscovery } from './ideCaptureRetry';
 import { resolveNativeIdeWorkspace, verifyNativeIdeStorage } from './nativeIdeWorkspace';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
@@ -294,7 +295,8 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 					const scope = nativeRecordingWorkspace?.recordingId === id ? nativeRecordingWorkspace.scope : undefined;
 					if (!scope) { return; }
-					const current = () => recording.sessionId === id && scope.key === getNativeWorkspace()?.key
+					const current = () => recording.sessionId === id && activeWorkflow?.permits(id, nativeProvider) === true
+						&& scope.key === getNativeWorkspace()?.key
 						&& scope.key === getNativeWorkspace(tracker.getApprovedFolders())?.key;
 					if (!current()) { return; }
 					const folder = scope.folders.length === 1 ? scope.folders[0] : (await vscode.window.showQuickPick(
@@ -302,29 +304,27 @@ export async function activate(context: vscode.ExtensionContext) {
 						{ title: 'Which approved folder does this chat belong to?' }))?.folder;
 					if (!folder || !current()) { return; }
 					const workspaceId = createHash('sha256').update(folder.uri.toString()).digest('hex');
-					const storeUnavailable = () => vscode.window.showWarningMessage(
-						`Could not verify the ${provider} chat store for this window. Reopen the assessment workspace and try again.`);
-					let chats: NativeIdeChat[];
-					try {
-						if (nativeProvider === 'cursor') {
-							const status = await verifyNativeIdeStorage(scope.store, scope.target);
-							if (!current()) { return; }
-							if (status !== 'ready') { void storeUnavailable(); return; }
-							chats = await cursorChats(join(profileStore!, 'state.vscdb'), basename(scope.store), workspaceId);
-						} else {
-							const store = await discoverCopilotWorkspace(scope.target, { appName: vscode.env.appName, workspaceStorageDir: scope.store });
-							if (!current()) { return; }
-							if (store.status === 'ready') {
-								chats = await copilotChats(store.chatSessionsDir, workspaceId);
-							} else if (store.status === 'chat_sessions_missing') {
-								chats = [];
-							} else {
-								void storeUnavailable();
-								return;
+					const findChats = async (): Promise<NativeIdeChat[] | undefined> => {
+						try {
+							if (nativeProvider === 'cursor') {
+								const status = await verifyNativeIdeStorage(scope.store, scope.target);
+								if (!current() || status !== 'ready') { return undefined; }
+								return await cursorChats(join(profileStore!, 'state.vscdb'), basename(scope.store), workspaceId);
 							}
-						}
-					} catch { chats = []; }
+							const store = await discoverCopilotWorkspace(scope.target, { appName: vscode.env.appName, workspaceStorageDir: scope.store });
+							if (!current()) { return undefined; }
+							if (store.status === 'chat_sessions_missing') { return []; }
+							return store.status === 'ready' ? await copilotChats(store.chatSessionsDir, workspaceId) : undefined;
+						} catch (error) { return isRetryableIdeReadError(error) ? [] : undefined; }
+					};
+					const chats = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Looking for saved ${provider} chats` },
+						() => retryIdeDiscovery(findChats, result => result?.length === 0, current));
 					if (!current()) { return; }
+					if (!chats) {
+						void vscode.window.showWarningMessage(
+							`Could not verify the ${provider} chat store for this window. Reopen the assessment workspace and try again.`);
+						return;
+					}
 					if (!chats.length) {
 						void vscode.window.showWarningMessage(`No saved ${provider} chats found in this workspace. Open your assessment chat in this IDE, wait for it to save, then try Connect Current AI Chat again.`);
 						return;
@@ -888,13 +888,19 @@ export async function activate(context: vscode.ExtensionContext) {
 				void vscode.window.showWarningMessage(`Could not read the selected ${name} chat. The previously connected chat is still active.`);
 				return;
 			}
-			if (state === 'ready') {
+			if (state === 'ready' || state === 'recovered') {
 				captureHealth.reconcile(provider, (activeNativeIde?.getApprovals(recording.sessionId ?? '', provider) ?? []).map(s => s.sourceSessionId));
-				void vscode.window.showInformationMessage(`${name} capture is ready. Send a new prompt in the selected chat.`);
+				void vscode.window.showInformationMessage(state === 'recovered' ? `${name} capture resumed for the selected chat.`
+					: `${name} capture is ready. Send a new prompt in the selected chat.`);
+				return;
+			}
+			if (state === 'retrying') {
+				captureHealth.interrupted(provider);
+				void vscode.window.showWarningMessage(`${name} capture paused while the chat store is temporarily unavailable. Retrying the selected chat.`);
 				return;
 			}
 			captureHealth.interrupted(provider);
-			void vscode.window.showWarningMessage(`${name} chat capture ${state}. Check the selected chat and Show Assessment AI Capture Status.`);
+			void vscode.window.showWarningMessage(`${name} chat capture ${state}. Check Show Assessment AI Capture Status and use Connect Current AI Chat to reconnect.`);
 		});
 		context.subscriptions.push(activeNativeIde);
 		activeNativeCodex = new NativeCodexCapture(recording, writer, activeWorkflow, state => {

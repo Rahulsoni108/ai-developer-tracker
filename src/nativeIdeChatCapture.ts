@@ -1,11 +1,12 @@
 import type { NativeIdeProvider } from './assessmentNativeSession';
 import type { AssessmentWorkflowConsent } from './assessmentWorkflowConsent';
 import { createCopilotEvent, createCursorEvent } from './eventSchema';
+import { IDE_RETRY_LIMIT, isRetryableIdeReadError } from './ideCaptureRetry';
 import type { ActivityWriter } from './jsonlWriter';
 import type { NativeIdeChat, NativeIdeMessage } from './nativeIdeChatSources';
 import type { RecordingController } from './recording';
 
-type State = 'initializing' | 'ready' | 'interrupted' | 'unavailable' | 'selection_unavailable' | 'declined';
+type State = 'initializing' | 'ready' | 'retrying' | 'recovered' | 'interrupted' | 'unavailable' | 'selection_unavailable' | 'declined';
 interface Capture {
 	recordingId: string;
 	chat: NativeIdeChat;
@@ -13,6 +14,7 @@ interface Capture {
 	generation: number;
 	index: number;
 	seen: Set<string>;
+	failedReads: number;
 }
 
 export class NativeIdeChatCapture {
@@ -36,7 +38,7 @@ export class NativeIdeChatCapture {
 
 	getApprovals(id: string, provider: NativeIdeProvider): { sourceSessionId: string; workspaceId: string }[] {
 		const capture = this.captures.get(provider);
-		if (!capture || capture.recordingId !== id || !this.current(id, provider)) { return []; }
+		if (!capture || capture.failedReads || capture.recordingId !== id || !this.current(id, provider)) { return []; }
 		const { sourceSessionId, workspaceId } = capture.chat.identity;
 		return [{ sourceSessionId, workspaceId }];
 	}
@@ -63,20 +65,18 @@ export class NativeIdeChatCapture {
 			if (!this.current(id, provider)) { throw new Error('Chat permission ended'); }
 			if (reconnecting) {
 				if (this.captures.get(provider) !== existing) { return; }
+				existing.failedReads = 0;
 			} else {
 				this.captures.set(provider, { recordingId: id, chat, sinceMs: Math.max(this.now(), sinceMs),
-					generation: this.generation++, index: 0, seen: new Set() });
+					generation: this.generation++, index: 0, seen: new Set(), failedReads: 0 });
 			}
 			this.notice(provider, 'ready');
-		} catch {
+		} catch (error) {
 			if (this.disposed || this.recording.sessionId !== id) { return; }
 			if (reconnecting) {
-				if (this.captures.get(provider) === existing) {
-					this.captures.delete(provider);
-					this.notice(provider, 'interrupted');
-				}
+				this.readFailed(provider, existing, error);
 			} else {
-				const priorChatActive = existing && this.captures.get(provider) === existing && this.current(id, provider);
+				const priorChatActive = existing && !existing.failedReads && this.captures.get(provider) === existing && this.current(id, provider);
 				this.notice(provider, priorChatActive ? 'selection_unavailable' : 'unavailable');
 			}
 		} finally { this.connecting.delete(provider); }
@@ -95,11 +95,22 @@ export class NativeIdeChatCapture {
 	private async captureBatch(): Promise<void> {
 		for (const [provider, capture] of this.captures) {
 			const authorized = () => this.captures.get(provider) === capture && this.current(capture.recordingId, provider);
+			if (!authorized()) { this.interrupt(provider, capture); continue; }
+			let messages: NativeIdeMessage[];
 			try {
-				if (!authorized()) { throw new Error('Chat permission ended'); }
-				const messages = await capture.chat.read(capture.sinceMs);
+				messages = await capture.chat.read(capture.sinceMs);
+			} catch (error) {
+				this.readFailed(provider, capture, error);
+				continue;
+			}
+			if (!authorized()) { this.interrupt(provider, capture); continue; }
+			if (capture.failedReads) {
+				capture.failedReads = 0;
+				this.notice(provider, 'recovered');
+			}
+			try {
 				for (const message of messages.sort((a, b) => a.timestampMs - b.timestampMs)) {
-					if (!authorized()) { break; }
+					if (!authorized() || capture.failedReads) { break; }
 					const key = message.role + ':' + message.id;
 					if (message.timestampMs <= capture.sinceMs || message.timestampMs > this.now() || capture.seen.has(key)) { continue; }
 					if (capture.seen.size >= 4096) { throw new Error('Chat capture limit reached'); }
@@ -107,12 +118,22 @@ export class NativeIdeChatCapture {
 					capture.seen.add(key);
 				}
 			} catch {
-				if (this.captures.get(provider) === capture) {
-					this.captures.delete(provider);
-					this.notice(provider, 'interrupted');
-				}
+				this.interrupt(provider, capture);
 			}
 		}
+	}
+
+	private readFailed(provider: NativeIdeProvider, capture: Capture, error: unknown): void {
+		if (this.captures.get(provider) !== capture) { return; }
+		if (this.current(capture.recordingId, provider) && isRetryableIdeReadError(error) && capture.failedReads < IDE_RETRY_LIMIT) {
+			if (++capture.failedReads === 1) { this.notice(provider, 'retrying'); }
+		} else { this.interrupt(provider, capture); }
+	}
+
+	private interrupt(provider: NativeIdeProvider, capture: Capture): void {
+		if (this.captures.get(provider) !== capture) { return; }
+		this.captures.delete(provider);
+		this.notice(provider, 'interrupted');
 	}
 
 	private write(capture: Capture, message: NativeIdeMessage): Promise<void> {

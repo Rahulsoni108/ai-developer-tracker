@@ -262,7 +262,7 @@ suite('Copilot Chat Reader', () => {
 				pollIntervalMs: 20
 			});
 
-			reader.start((batch) => batches.push(batch));
+			reader.start((batch) => { batches.push(batch); });
 
 			await writeFile(sessionFile, JSON.stringify({
 				kind: 0,

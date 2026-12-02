@@ -157,13 +157,14 @@ export class CopilotChatReader {
 	/**
 	 * Starts interval polling of the chatSessions directory.
 	 */
-	start(onBatch: (batch: CopilotReadBatch) => void): void {
+	start(onBatch: (batch: CopilotReadBatch) => void | Promise<void>, current = () => true): void {
 		if (this.disposed || this.pollTimer) {
 			return;
 		}
 
 		const interval = this.options.pollIntervalMs;
 		this.pollTimer = setInterval(async () => {
+			if (!current()) { this.stop(); return; }
 			if (this.polling || this.disposed) {
 				return;
 			}
@@ -171,7 +172,7 @@ export class CopilotChatReader {
 			try {
 				const batch = await this.readOnce();
 				if (batch.prompts.length > 0 || batch.responses.length > 0) {
-					onBatch(batch);
+					await onBatch(batch);
 				}
 			} catch (err) {
 				this.options.onDiagnostic?.('file_read_error', err);

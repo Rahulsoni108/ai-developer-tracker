@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { discoverCopilotWorkspace, isCopilotHost } from '../copilotDiscovery';
+import { IDE_RETRY_LIMIT, retryIdeDiscovery } from '../ideCaptureRetry';
 import { copilotChats } from '../nativeIdeChatSources';
 
 suite('Copilot Chat Discovery', () => {
@@ -60,6 +61,31 @@ suite('Copilot Chat Discovery', () => {
 		const active = await createStore('active-user-data', project, false);
 		assert.deepEqual(await discoverCopilotWorkspace(project, { appName }), { status: 'storage_unavailable' });
 		assert.deepEqual(await discoverCopilotWorkspace(project, { appName, workspaceStorageDir: active }), { status: 'chat_sessions_missing', workspaceId });
+	});
+
+	test('rechecks the same store as Copilot saves its first chat', async () => {
+		const active = await createStore('active-user-data', project, false);
+		const sessionId = randomUUID();
+		const result = await retryIdeDiscovery(async () => {
+			const store = await discoverCopilotWorkspace(project, { appName, workspaceStorageDir: active });
+			if (store.status === 'chat_sessions_missing') {
+				await mkdir(join(active, 'chatSessions'));
+				await writeFile(join(active, 'chatSessions', sessionId + '.jsonl'), 'synthetic log\n');
+				return [];
+			}
+			return store.status === 'ready' ? await copilotChats(store.chatSessionsDir, 'a'.repeat(64)) : undefined;
+		}, chats => chats?.length === 0, () => true, 0);
+		assert.deepEqual(result?.map(chat => chat.identity.sourceSessionId), [sessionId]);
+	});
+
+	test('empty discovery retries are bounded and stop as soon as the recording is no longer current', async () => {
+		let scans = 0;
+		const read = async () => { scans++; return []; };
+		assert.deepEqual(await retryIdeDiscovery(read, () => true, () => true, 0), []);
+		assert.equal(scans, IDE_RETRY_LIMIT + 1);
+		scans = 0;
+		assert.equal(await retryIdeDiscovery(read, () => true, () => scans === 0, 0), undefined);
+		assert.equal(scans, 1);
 	});
 
 	test('rejects a current store whose metadata belongs to a different workspace', async () => {

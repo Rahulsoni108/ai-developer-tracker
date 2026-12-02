@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { RecordingController } from '../recording';
 import { NativeIdeChatCapture } from '../nativeIdeChatCapture';
+import { IDE_RETRY_LIMIT } from '../ideCaptureRetry';
 import { cursorChats, copilotChats, type NativeIdeChat } from '../nativeIdeChatSources';
 import { validateEvent, type TrackerEvent } from '../eventSchema';
 
@@ -17,6 +18,73 @@ suite('Native IDE chat capture', () => {
 	let temporary: string;
 	setup(async () => { temporary = await mkdtemp(join(await realpath(tmpdir()), 'assessment-native-ide-')); });
 	teardown(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+	test('an approved Copilot chat recovers from a missing file without repeating events or confirmation', async () => {
+		const chatId = randomUUID();
+		const path = join(temporary, chatId + '.jsonl');
+		const moved = path + '.tmp';
+		await writeFile(path, line({ kind: 0, v: { version: 3, sessionId: chatId, creationDate: start - 10, requests: [] } }));
+		const [chat] = await copilotChats(temporary, workspaceId);
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		const notices: string[] = [];
+		const written: TrackerEvent[] = [];
+		let now = start;
+		let authorizations = 0;
+		const prompt = (requestId: string) => line({ kind: 2, k: ['requests'], v: [
+			{ requestId, timestamp: ++now, message: { text: 'Synthetic prompt' } }
+		] });
+		const capture = new NativeIdeChatCapture(recording, { write: async event => { written.push(event); }, flush: async () => {} },
+			{ permits: () => true, enrollNative: async () => { authorizations++; return new Date(start).toISOString(); } },
+			(_, state) => notices.push(state), () => now);
+		try {
+			await recording.start();
+			const id = recording.sessionId!;
+			await capture.connect(id, chat, async () => true);
+			await appendFile(path, prompt('first'));
+			await capture.poll();
+			await rename(path, moved);
+			await capture.poll();
+			assert.equal(notices.at(-1), 'retrying');
+			assert.deepEqual(capture.getApprovals(id, 'copilot'), []);
+			await appendFile(moved, prompt('second'));
+			await rename(moved, path);
+			await capture.poll();
+			assert.equal(notices.at(-1), 'recovered');
+			assert.equal(authorizations, 1);
+			assert.deepEqual(capture.getApprovals(id, 'copilot'), [{ sourceSessionId: chatId, workspaceId }]);
+			assert.deepEqual(written.map(event => 'messageId' in event.payload ? event.payload.messageId : undefined), ['first', 'second']);
+		} finally { capture.dispose(); recording.dispose(); }
+	});
+
+	for (const end of ['budget', 'permission'] as const) {
+		test(`a temporarily locked Cursor chat stops retrying after ${end} ends`, async () => {
+			const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+			let allowed = true;
+			let reads = 0;
+			const chat: NativeIdeChat = { provider: 'cursor', updatedAt: start,
+				identity: { workspaceId, sourceSessionId: randomUUID(), sourceFileReference: 'cursor-file:' + 'b'.repeat(64), createdAt: new Date(start).toISOString() },
+				read: async () => {
+					if (++reads === 1) { return []; }
+					throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+				}
+			};
+			const notices: string[] = [];
+			const capture = new NativeIdeChatCapture(recording, { write: async () => assert.fail('Failed read emitted an event'), flush: async () => {} },
+				{ permits: () => allowed, enrollNative: async () => new Date(start).toISOString() }, (_, state) => notices.push(state), () => start);
+			try {
+				await recording.start();
+				const id = recording.sessionId!;
+				await capture.connect(id, chat, async () => true);
+				await capture.poll();
+				assert.equal(notices.at(-1), 'retrying');
+				if (end === 'permission') { allowed = false; }
+				for (let poll = 0; poll < IDE_RETRY_LIMIT + 2; poll++) { await capture.poll(); }
+				assert.equal(reads, end === 'budget' ? IDE_RETRY_LIMIT + 2 : 2);
+				assert.deepEqual(notices, ['initializing', 'ready', 'retrying', 'interrupted']);
+				assert.deepEqual(capture.getApprovals(id, 'cursor'), []);
+			} finally { capture.dispose(); recording.dispose(); }
+		});
+	}
 
 	test('a saved Copilot chat must read successfully before reconnect is ready', async () => {
 		const id = randomUUID();

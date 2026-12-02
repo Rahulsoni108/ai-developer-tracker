@@ -232,12 +232,13 @@ export class CursorSqliteReader {
 	/**
 	 * Starts interval polling. Safe against concurrent poll overlapping.
 	 */
-	startPolling(callback: (batch: CursorReadBatch) => void | Promise<void>): void {
+	startPolling(callback: (batch: CursorReadBatch) => void | Promise<void>, current = () => true): void {
 		if (this.disposed || this.pollTimer) {
 			return;
 		}
 
 		this.pollTimer = setInterval(async () => {
+			if (!current()) { this.stopPolling(); return; }
 			if (this.polling || this.disposed) {
 				return;
 			}

@@ -4,6 +4,7 @@ import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { NativeIdeProvider, NativeSessionIdentity } from './assessmentNativeSession';
+import { RetryableIdeReadError } from './ideCaptureRetry';
 import { readCopilotMessages } from './nativeCopilotSessionLog';
 
 export interface NativeIdeMessage {
@@ -136,7 +137,7 @@ export async function copilotChats(directory: string, workspaceId: string): Prom
 					}
 					const buffer = Buffer.alloc(current.size);
 					const { bytesRead } = await handle.read({ buffer, length: buffer.length, position: 0 });
-					if (bytesRead !== buffer.length) { throw new Error('Copilot chat file changed during read'); }
+					if (bytesRead !== buffer.length) { throw new RetryableIdeReadError('Copilot chat file changed during read'); }
 					const { createdAt, messages } = readCopilotMessages(buffer.toString('utf8'), id, sinceMs);
 					if (chatCreation !== undefined && chatCreation !== createdAt) { throw new Error('Copilot chat identity changed'); }
 					chatCreation = createdAt;
