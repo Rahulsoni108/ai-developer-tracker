@@ -7,6 +7,7 @@ import { copilotChats, cursorChats, type NativeIdeChat } from './nativeIdeChatSo
 import type { NativeIdeProvider } from './assessmentNativeSession';
 import { isCursorEnvironment } from './cursorDiscovery';
 import { discoverCopilotWorkspace, isCopilotHost } from './copilotDiscovery';
+import { resolveNativeIdeWorkspace, verifyNativeIdeStorage } from './nativeIdeWorkspace';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
 import { execFile } from 'node:child_process';
@@ -90,13 +91,11 @@ export async function activate(context: vscode.ExtensionContext) {
 		&& !context.globalStorageUri.authority && vscode.env.uiKind === vscode.UIKind.Desktop && !vscode.env.remoteName
 		? vscode.Uri.file(context.globalStorageUri.fsPath) : context.globalStorageUri;
 	const storageDirectory = context.storageUri?.scheme === 'file' ? context.storageUri : context.globalStorageUri;
-	const workspaceStore = context.storageUri && ['file', 'vscode-userdata'].includes(context.storageUri.scheme)
-		&& !context.storageUri.authority ? dirname(context.storageUri.fsPath) : undefined;
 	const profileStore = queueStorageUri.scheme === 'file' ? dirname(queueStorageUri.fsPath) : undefined;
+	const getNativeWorkspace = (folders = vscode.workspace.workspaceFolders) =>
+		resolveNativeIdeWorkspace(context.storageUri, vscode.workspace.workspaceFile, folders);
 	const nativeIdeProviders = (): NativeIdeProvider[] => {
-		if (vscode.env.uiKind !== vscode.UIKind.Desktop || vscode.env.remoteName || vscode.workspace.workspaceFile
-			|| vscode.workspace.workspaceFolders?.length !== 1 || vscode.workspace.workspaceFolders[0].uri.scheme !== 'file'
-			|| !workspaceStore || basename(dirname(workspaceStore)) !== 'workspaceStorage' || !/^[a-f0-9]{32}$/.test(basename(workspaceStore))) { return []; }
+		if (vscode.env.uiKind !== vscode.UIKind.Desktop || vscode.env.remoteName || !getNativeWorkspace()) { return []; }
 		if (isCursorEnvironment(vscode.env.appName)) { return profileStore && basename(profileStore) === 'globalStorage' ? ['cursor'] : []; }
 		return isCopilotHost(vscode.env.appName) ? ['copilot'] : [];
 	};
@@ -293,39 +292,56 @@ export async function activate(context: vscode.ExtensionContext) {
 						void vscode.window.showWarningMessage(`${provider} chat capture requires server support and an active assessment recording. Check Show Assessment Status.`);
 						return;
 					}
-					const folders = tracker.getApprovedFolders();
-					if (folders.length !== 1 || recording.sessionId !== id || !nativeIdeProviders().includes(nativeProvider)) { return; }
-					const workspaceId = createHash('sha256').update(folders[0].uri.toString()).digest('hex');
+					const scope = nativeRecordingWorkspace?.recordingId === id ? nativeRecordingWorkspace.scope : undefined;
+					if (!scope) { return; }
+					const current = () => recording.sessionId === id && scope.key === getNativeWorkspace()?.key
+						&& scope.key === getNativeWorkspace(tracker.getApprovedFolders())?.key;
+					if (!current()) { return; }
+					const folder = scope.folders.length === 1 ? scope.folders[0] : (await vscode.window.showQuickPick(
+						scope.folders.map(folder => ({ label: folder.name, description: folder.uri.fsPath, folder })),
+						{ title: 'Which approved folder does this chat belong to?' }))?.folder;
+					if (!folder || !current()) { return; }
+					const workspaceId = createHash('sha256').update(folder.uri.toString()).digest('hex');
+					const storeUnavailable = () => vscode.window.showWarningMessage(
+						`Could not verify the ${provider} chat store for this window. Reopen the assessment workspace and try again.`);
 					let chats: NativeIdeChat[];
 					try {
 						if (nativeProvider === 'cursor') {
-							chats = await cursorChats(join(profileStore!, 'state.vscdb'), basename(workspaceStore!), workspaceId);
+							const status = await verifyNativeIdeStorage(scope.store, scope.target);
+							if (!current()) { return; }
+							if (status !== 'ready') { void storeUnavailable(); return; }
+							chats = await cursorChats(join(profileStore!, 'state.vscdb'), basename(scope.store), workspaceId);
 						} else {
-							const store = await discoverCopilotWorkspace(folders[0].uri.fsPath, { appName: vscode.env.appName, workspaceStorageDir: workspaceStore });
-							if (recording.sessionId !== id) { return; }
+							const store = await discoverCopilotWorkspace(scope.target, { appName: vscode.env.appName, workspaceStorageDir: scope.store });
+							if (!current()) { return; }
 							if (store.status === 'ready') {
 								chats = await copilotChats(store.chatSessionsDir, workspaceId);
 							} else if (store.status === 'chat_sessions_missing') {
 								chats = [];
 							} else {
-								void vscode.window.showWarningMessage('Could not verify the Copilot chat store for this VS Code window. Reopen the assessment folder in this window and try again.');
+								void storeUnavailable();
 								return;
 							}
 						}
 					} catch { chats = []; }
+					if (!current()) { return; }
 					if (!chats.length) {
-						void vscode.window.showWarningMessage(`No saved ${provider} chats found for this folder. Open your assessment chat in this IDE, wait for it to save, then try Connect Current AI Chat again.`);
+						void vscode.window.showWarningMessage(`No saved ${provider} chats found in this workspace. Open your assessment chat in this IDE, wait for it to save, then try Connect Current AI Chat again.`);
 						return;
 					}
 					const selected = await vscode.window.showQuickPick(chats.map(chat => ({
 						label: `${provider} chat …${chat.identity.sourceSessionId.slice(-8)}`,
 						description: `Last active ${new Date(chat.updatedAt).toLocaleString()}`,
-						detail: `Started ${new Date(chat.identity.createdAt).toLocaleString()} · ${folders[0].name}`,
+						detail: `Started ${new Date(chat.identity.createdAt).toLocaleString()}`,
 						chat
 					})), { title: `Select your exact ${provider} assessment chat`, placeHolder: 'Use the session ID and last activity time to identify your chat' });
-					if (selected && recording.sessionId === id) {
-						await activeNativeIde.connect(id, selected.chat, async detail => await vscode.window.showWarningMessage(
-							`Authorize this exact ${provider} assessment chat?`, { modal: true, detail }, 'Connect & Allow') === 'Connect & Allow');
+					if (selected && current()) {
+						await activeNativeIde.connect(id, selected.chat, async detail => {
+							const scopeDetail = scope.folders.length > 1 ? `Assessment folder for this chat is ${folder.name} (${folder.uri.fsPath}).\n\n` : '';
+							return current() && await vscode.window.showWarningMessage(
+								`Authorize this exact ${provider} assessment chat?`, { modal: true, detail: scopeDetail + detail },
+								'Connect & Allow') === 'Connect & Allow' && current();
+						});
 					}
 					return;
 				}
@@ -441,6 +457,16 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	} else { queueStatus.text = 'Queue unavailable'; queueStatus.show(); }
 	const tracker = new FileTracker(recording, writer, storageDirectory, reportError);
+	let nativeRecordingWorkspace: { recordingId: string; scope: NonNullable<ReturnType<typeof getNativeWorkspace>> } | undefined;
+	context.subscriptions.push(recording.addLifecycleListener({
+		prepare: async () => {},
+		started: recordingId => {
+			const scope = getNativeWorkspace(tracker.getApprovedFolders());
+			nativeRecordingWorkspace = scope && scope.key === getNativeWorkspace()?.key ? { recordingId, scope } : undefined;
+		},
+		stopped: () => { nativeRecordingWorkspace = undefined; },
+		cancelled: () => { nativeRecordingWorkspace = undefined; }
+	}));
 	const correlator = new ActivityCorrelator(recording, writer, {
 		approvedWorkspaces: () => tracker.getApprovedFolders().map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
 		isExcludedPath,

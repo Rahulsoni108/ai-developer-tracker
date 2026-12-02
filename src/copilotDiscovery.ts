@@ -1,6 +1,6 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { lstat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { verifyNativeIdeStorage, type NativeIdeWorkspaceTarget } from './nativeIdeWorkspace';
 
 export interface CopilotDiscoveryOptions {
 	appName: string;
@@ -18,34 +18,17 @@ export function isCopilotHost(appName: string): boolean {
 }
 
 export async function discoverCopilotWorkspace(
-	workspacePath: string,
+	workspace: string | NativeIdeWorkspaceTarget,
 	{ appName, workspaceStorageDir }: CopilotDiscoveryOptions
 ): Promise<CopilotDiscoveryResult> {
 	if (!isCopilotHost(appName)) { return { status: 'not_vscode' }; }
 
-	if (!workspaceStorageDir || !isAbsolute(workspaceStorageDir) || basename(dirname(workspaceStorageDir)) !== 'workspaceStorage') {
-		return { status: 'storage_unavailable' };
-	}
+	if (!workspaceStorageDir) { return { status: 'storage_unavailable' }; }
+	const target = typeof workspace === 'string' ? { kind: 'folder' as const, path: workspace } : workspace;
+	const status = await verifyNativeIdeStorage(workspaceStorageDir, target);
+	if (status !== 'ready') { return { status }; }
+
 	const workspaceId = basename(workspaceStorageDir);
-	if (!/^[a-f0-9]{32}$/.test(workspaceId)) { return { status: 'storage_unavailable' }; }
-
-	// The host provides the exact store. A matching project in a different store is insufficient.
-	try {
-		if (await realpath(workspaceStorageDir) !== resolve(workspaceStorageDir)) { return { status: 'storage_unavailable' }; }
-		const metadataPath = join(workspaceStorageDir, 'workspace.json');
-		const metadata = await lstat(metadataPath);
-		if (!metadata.isFile()) { return { status: 'workspace_unverified' }; }
-		const { folder } = JSON.parse(await readFile(metadataPath, 'utf8')) as { folder?: unknown };
-		if (typeof folder !== 'string') { return { status: 'workspace_unverified' }; }
-		const uri = new URL(folder);
-		if (uri.protocol !== 'file:' || uri.host || uri.search || uri.hash
-			|| await realpath(fileURLToPath(uri)) !== await realpath(workspacePath)) {
-			return { status: 'workspace_unverified' };
-		}
-	} catch {
-		return { status: 'workspace_unverified' };
-	}
-
 	const chatSessionsDir = join(workspaceStorageDir, 'chatSessions');
 	try {
 		return (await lstat(chatSessionsDir)).isDirectory()
