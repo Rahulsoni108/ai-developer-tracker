@@ -1,8 +1,10 @@
 import * as assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { EventPersistence } from '../eventPersistence';
 import { CopilotCapture, type CopilotCaptureState } from '../copilotCapture';
 import { RecordingController } from '../recording';
 import type { ActivityWriter } from '../jsonlWriter';
@@ -11,6 +13,7 @@ import type { TrackerEvent, CodexMessagePayload } from '../eventSchema';
 suite('Copilot Capture Controller', () => {
 	let testDir: string;
 	let workspaceDir: string;
+	let workspaceId: string;
 	let codeUserDir: string;
 	let chatSessionsDir: string;
 
@@ -25,6 +28,7 @@ suite('Copilot Capture Controller', () => {
 	setup(async () => {
 		testDir = join(tmpdir(), `copilot-capture-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		workspaceDir = join(testDir, 'candidate-copilot-project');
+		workspaceId = createHash('sha256').update(pathToFileURL(workspaceDir).href).digest('hex');
 		codeUserDir = join(testDir, 'Code', 'User');
 
 		const workspaceStorage = join(codeUserDir, 'workspaceStorage', 'hash-test-copilot');
@@ -57,6 +61,7 @@ suite('Copilot Capture Controller', () => {
 
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => workspaceId,
 			codeUserDir: join(testDir, 'nonexistent-user'),
 			onStateChange: s => states.push(s)
 		});
@@ -74,6 +79,7 @@ suite('Copilot Capture Controller', () => {
 
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => workspaceId,
 			codeUserDir,
 			pollIntervalMs: 25,
 			onStateChange: s => states.push(s)
@@ -125,11 +131,44 @@ suite('Copilot Capture Controller', () => {
 		assert.equal(responseEvent?.source, 'copilot');
 		assert.equal((responseEvent?.payload as CodexMessagePayload).text, 'Add appropriate composite indexes.');
 
+		// The production writer receives fixture-only source approval to isolate workspace identity.
+		const approvedEvents: unknown[] = [];
+		const persistence = new EventPersistence({ enqueue: async event => { approvedEvents.push(event); }, close: async () => {} },
+			{ write: async () => {}, flush: async () => {} }, undefined, { context: () => ({
+				recordingActive: recording.isRecording, sessionId: recording.sessionId!, approvedWorkspaceIds: [workspaceId],
+				confirmedCodexSessions: [], codexContentConsent: false,
+				confirmedCopilotSessions: [{ sourceSessionId: 'live-session', workspaceId }], copilotContentConsent: true
+			}) });
+		try {
+			assert.equal(capture.getDiscovery()?.workspaceId, 'hash-test-copilot');
+			for (const event of writer.written) {
+				assert.equal(event.workspaceId, workspaceId);
+				await persistence.write(event);
+			}
+			await assert.rejects(persistence.write({ ...writer.written[0], eventId: randomUUID(), workspaceId: 'hash-test-copilot' }));
+			assert.deepEqual(approvedEvents, writer.written);
+		} finally { await persistence.close(); }
+
 		// Stop recording
 		await recording.stop();
 		assert.equal(capture.getState(), 'stopped');
 
 		capture.dispose();
+	});
+
+	test('skips discovery when the workspace has no recording approval', async () => {
+		const recording = createRecording();
+		const capture = new CopilotCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => undefined,
+			codeUserDir
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), false);
+			assert.equal(capture.getState(), 'unavailable');
+			assert.equal(capture.getDiscovery(), undefined);
+		} finally { capture.dispose(); recording.dispose(); }
 	});
 
 	test('transitions to interrupted if chatSessions directory is missing', async () => {
@@ -146,6 +185,7 @@ suite('Copilot Capture Controller', () => {
 
 		const capture = new CopilotCapture(recording, writer, {
 			workspacePath: altWorkspace,
+			approvedWorkspaceId: () => workspaceId,
 			codeUserDir,
 			onStateChange: s => states.push(s)
 		});

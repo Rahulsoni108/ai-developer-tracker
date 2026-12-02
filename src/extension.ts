@@ -522,17 +522,19 @@ export async function activate(context: vscode.ExtensionContext) {
 		}),
 		vscode.commands.registerCommand(REVOKE_CLAUDE_CAPTURE_COMMAND, () => claudeUi.revoke()));
 
-	const primaryWorkspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+	const primaryWorkspace = vscode.workspace.workspaceFolders?.[0]?.uri;
 	if (primaryWorkspace) {
+		const approvedWorkspaceId = () => tracker.getFileContext(primaryWorkspace, true)?.workspaceId;
 		const cursorCapture = new CursorCapture(recording, writer, {
-			workspacePath: primaryWorkspace,
+			workspacePath: primaryWorkspace.fsPath,
+			approvedWorkspaceId,
 			appName: vscode.env.appName,
 			onDiagnostic: (diagnostic, details) => {
 				output.appendLine('Cursor capture diagnostic: ' + diagnostic + (details ? ' ' + JSON.stringify(details) : ''));
 			},
 			onStateChange: state => {
 				if (state === 'ready') {
-					captureHealth.readerReady('cursor', [primaryWorkspace]);
+					captureHealth.readerReady('cursor', [primaryWorkspace.fsPath]);
 				} else if (state === 'interrupted') {
 					captureHealth.interrupted('cursor');
 				} else if (state === 'initializing') {
@@ -541,13 +543,14 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 		});
 		const copilotCapture = new CopilotCapture(recording, writer, {
-			workspacePath: primaryWorkspace,
+			workspacePath: primaryWorkspace.fsPath,
+			approvedWorkspaceId,
 			onDiagnostic: (diagnostic, details) => {
 				output.appendLine('Copilot capture diagnostic: ' + diagnostic + (details ? ' ' + JSON.stringify(details) : ''));
 			},
 			onStateChange: state => {
 				if (state === 'ready') {
-					captureHealth.readerReady('copilot', [primaryWorkspace]);
+					captureHealth.readerReady('copilot', [primaryWorkspace.fsPath]);
 				} else if (state === 'interrupted') {
 					captureHealth.interrupted('copilot');
 				} else if (state === 'initializing') {

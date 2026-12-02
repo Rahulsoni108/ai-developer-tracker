@@ -1,9 +1,11 @@
 import * as assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { EventPersistence } from '../eventPersistence';
 import { CursorCapture, type CursorCaptureState } from '../cursorCapture';
 import { RecordingController } from '../recording';
 import type { ActivityWriter } from '../jsonlWriter';
@@ -12,6 +14,7 @@ import type { TrackerEvent } from '../eventSchema';
 suite('Cursor Capture Controller', () => {
 	let testDir: string;
 	let workspaceDir: string;
+	let workspaceId: string;
 	let cursorUserDir: string;
 	let stateDbPath: string;
 
@@ -26,6 +29,7 @@ suite('Cursor Capture Controller', () => {
 	setup(async () => {
 		testDir = join(tmpdir(), `cursor-capture-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		workspaceDir = join(testDir, 'my-candidate-project');
+		workspaceId = createHash('sha256').update(pathToFileURL(workspaceDir).href).digest('hex');
 		cursorUserDir = join(testDir, 'Cursor', 'User');
 
 		const workspaceStorage = join(cursorUserDir, 'workspaceStorage', 'hash-test-ws');
@@ -64,6 +68,7 @@ suite('Cursor Capture Controller', () => {
 
 		const capture = new CursorCapture(recording, writer, {
 			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => workspaceId,
 			appName: 'Visual Studio Code',
 			onStateChange: s => states.push(s)
 		});
@@ -80,6 +85,7 @@ suite('Cursor Capture Controller', () => {
 
 		const capture = new CursorCapture(recording, writer, {
 			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => workspaceId,
 			appName: 'Cursor',
 			cursorUserDir,
 			pollIntervalMs: 25,
@@ -120,6 +126,24 @@ suite('Cursor Capture Controller', () => {
 		assert.equal(writer.written[0].source, 'cursor');
 		assert.equal(writer.written[0].sourceSessionId, genUUID);
 
+		// The production writer receives fixture-only source approval to isolate workspace identity.
+		const approvedEvents: unknown[] = [];
+		const persistence = new EventPersistence({ enqueue: async event => { approvedEvents.push(event); }, close: async () => {} },
+			{ write: async () => {}, flush: async () => {} }, undefined, { context: () => ({
+				recordingActive: recording.isRecording, sessionId: recording.sessionId!, approvedWorkspaceIds: [workspaceId],
+				confirmedCodexSessions: [], codexContentConsent: false,
+				confirmedCursorSessions: [{ sourceSessionId: genUUID, workspaceId }], cursorContentConsent: true
+			}) });
+		try {
+			assert.equal(capture.getDiscovery()?.workspaceId, 'hash-test-ws');
+			for (const event of writer.written) {
+				assert.equal(event.workspaceId, workspaceId);
+				await persistence.write(event);
+			}
+			await assert.rejects(persistence.write({ ...writer.written[0], eventId: randomUUID(), workspaceId: 'hash-test-ws' }));
+			assert.deepEqual(approvedEvents, writer.written);
+		} finally { await persistence.close(); }
+
 		// Stop recording
 		await recording.stop();
 		assert.equal(capture.getState(), 'stopped');
@@ -127,6 +151,22 @@ suite('Cursor Capture Controller', () => {
 		assert.equal(capture.getParser(), undefined);
 
 		capture.dispose();
+	});
+
+	test('skips discovery when the workspace has no recording approval', async () => {
+		const recording = createRecording();
+		const capture = new CursorCapture(recording, new MockWriter(), {
+			workspacePath: workspaceDir,
+			approvedWorkspaceId: () => undefined,
+			cursorUserDir,
+			appName: 'Cursor'
+		});
+		try {
+			await recording.start();
+			assert.equal(await capture.waitForReady(), false);
+			assert.equal(capture.getState(), 'unavailable');
+			assert.equal(capture.getDiscovery(), undefined);
+		} finally { capture.dispose(); recording.dispose(); }
 	});
 
 	test('transitions to interrupted if state.vscdb is missing', async () => {
@@ -138,6 +178,7 @@ suite('Cursor Capture Controller', () => {
 
 		const capture = new CursorCapture(recording, writer, {
 			workspacePath: emptyProjectDir,
+			approvedWorkspaceId: () => workspaceId,
 			appName: 'Cursor',
 			cursorUserDir
 		});

@@ -15,6 +15,7 @@ export type CopilotCaptureState =
 
 export interface CopilotCaptureOptions {
 	workspacePath: string;
+	approvedWorkspaceId: () => string | undefined;
 	codeUserDir?: string;
 	codeUserDirs?: string[];
 	pollIntervalMs?: number;
@@ -77,6 +78,12 @@ export class CopilotCapture {
 			return false;
 		}
 
+		const workspaceId = this.options.approvedWorkspaceId();
+		if (!workspaceId) {
+			this.setState('unavailable');
+			this.options.onDiagnostic?.('workspace_not_approved');
+			return false;
+		}
 		this.setState('initializing');
 
 		const discovery = await discoverCopilotWorkspace(this.options.workspacePath, {
@@ -94,7 +101,7 @@ export class CopilotCapture {
 		// Create Parser
 		this.parser = new CopilotEventParser(this.writer, {
 			recordingSessionId: recordingId,
-			workspaceId: discovery.workspaceId ?? 'copilot-workspace',
+			workspaceId,
 			sourceSessionId: discovery.workspaceId,
 			privacyFilter: this.options.privacyFilter,
 			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)

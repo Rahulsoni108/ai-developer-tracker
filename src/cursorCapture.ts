@@ -15,6 +15,7 @@ export type CursorCaptureState =
 
 export interface CursorCaptureOptions {
 	workspacePath: string;
+	approvedWorkspaceId: () => string | undefined;
 	appName?: string;
 	pollIntervalMs?: number;
 	cursorUserDir?: string;
@@ -84,6 +85,12 @@ export class CursorCapture {
 			return false;
 		}
 
+		const workspaceId = this.options.approvedWorkspaceId();
+		if (!workspaceId) {
+			this.setState('unavailable');
+			this.options.onDiagnostic?.('workspace_not_approved');
+			return false;
+		}
 		this.setState('initializing');
 
 		const discovery = await discoverCursorWorkspace(this.options.workspacePath, {
@@ -102,7 +109,7 @@ export class CursorCapture {
 		// Create Parser
 		this.parser = new CursorEventParser(this.writer, {
 			recordingSessionId: recordingId,
-			workspaceId: discovery.workspaceId ?? 'cursor-workspace',
+			workspaceId,
 			sourceSessionId: discovery.workspaceId,
 			privacyFilter: this.options.privacyFilter,
 			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)
