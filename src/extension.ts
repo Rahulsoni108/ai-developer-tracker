@@ -943,6 +943,13 @@ export async function activate(context: vscode.ExtensionContext) {
 				}); } catch { void vscode.window.showWarningMessage('Permissions are not confirmed revoked on Rails. Local capture/delivery remain blocked; evidence is retained. Retry the relevant revoke command after restoring connectivity.'); }
 			}));
 	}
+	try {
+		if (await assessmentStore.migrateLegacyCredentials()) {
+			output.appendLine('Some assessment credentials could not be migrated to SecretStorage. Check secure storage access and reload. Existing assessment evidence is preserved.');
+		}
+	} catch {
+		output.appendLine('Assessment credential migration could not read local extension state. Check local storage access and reload.');
+	}
 	await assessment.initialize();
 	if (disclosureConsent && queue) { context.subscriptions.push(new DisclosureCaptureMonitor(recording, assessment, disclosureConsent, queue, undefined, 5000, id => !!workflowLifecycle && assessment.isAssociatedSession(id))); }
 	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, async () => {

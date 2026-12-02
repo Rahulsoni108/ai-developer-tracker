@@ -80,6 +80,8 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 			if (controller.view.reason === 'rejected') {
 				void vscode.window.showWarningMessage(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
 					: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
+			} else if (controller.view.reason === 'storage') {
+				void vscode.window.showWarningMessage('Could not save the assessment connection securely. Check this IDE’s SecretStorage and local storage access before trying again.');
 			} else if (controller.view.reason) {
 				void vscode.window.showWarningMessage('Could not pair the assessment. Open Show Assessment Status for details.');
 			}

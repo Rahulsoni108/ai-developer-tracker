@@ -2,16 +2,17 @@ import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { RecordingController } from '../recording';
 import { AssessmentController, type AssessmentEvidence, type AssessmentView } from '../assessmentController';
-import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, type AssessmentStore, type AssessmentMetadata } from '../assessmentStorage';
+import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, assessmentCredentialKey, type AssessmentMetadata } from '../assessmentStorage';
 import { AssessmentApiError, MockAssessmentApiClient, UnavailableAssessmentApiClient } from '../assessmentApiClient';
 import { RailsAssessmentApiClient } from '../railsAssessmentApiClient';
 
 suite('Assessment lifecycle foundation', () => {
-	let controller: AssessmentController; let recording: RecordingController; let mock: MockAssessmentApiClient; let store: AssessmentStore;
+	let controller: AssessmentController; let recording: RecordingController; let mock: MockAssessmentApiClient; let store: AssessmentConnectionStore;
 	let state: Map<string, unknown>; let secrets: Map<string, string>; let views: AssessmentView[]; let serverTime: number;
 	let recordingConsent: boolean; let uploadConsent: boolean; let recordingDialogs: number; let uploadDialogs: number;
 	let starts: number; let submits: number; let flushes: number; let disables: number;
 	let pending: number; let total: number; let missing: number; let failFlush: boolean; let evidence: AssessmentEvidence;
+	let failSecretRead: boolean; let ignoreSecretWrite: boolean;
 	function newRecording(): void {
 		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => { recordingDialogs++; return recordingConsent; });
 	}
@@ -25,9 +26,13 @@ suite('Assessment lifecycle foundation', () => {
 		state = new Map(); secrets = new Map(); views = []; serverTime = Date.parse('2030-01-01T00:00:00.000Z');
 		recordingConsent = true; uploadConsent = true; recordingDialogs = 0; uploadDialogs = 0; starts = 0; submits = 0; flushes = 0; disables = 0;
 		pending = 0; total = 0; missing = 0; failFlush = false;
+		failSecretRead = false; ignoreSecretWrite = false;
 		store = new AssessmentConnectionStore({ get: <T>(key: string, defaultValue?: T) => (state.get(key) ?? defaultValue) as T,
-			update: async (key, value) => { state.set(key, structuredClone(value)); } }, {
-			get: async key => secrets.get(key), store: async (key, value) => { secrets.set(key, value); }
+			keys: () => [...state.keys()],
+			update: async (key, value) => { if (value === undefined) { state.delete(key); } else { state.set(key, structuredClone(value)); } } }, {
+			get: async key => { if (failSecretRead) { throw new Error('Synthetic secure storage failure'); } return secrets.get(key); },
+			store: async (key, value) => { if (!ignoreSecretWrite) { secrets.set(key, value); } },
+			delete: async key => { secrets.delete(key); }
 		});
 		mock = new MockAssessmentApiClient(() => new Date(serverTime)); mock.seedInvitation('DUMMY-PAIR', '42');
 		const start = mock.startOrResume.bind(mock); mock.startOrResume = async (...args) => {
@@ -59,6 +64,62 @@ suite('Assessment lifecycle foundation', () => {
 		assert.equal(secrets.size, 1); const serialized = JSON.stringify([...state]);
 		assert.equal(serialized.includes('DUMMY-PAIR'), false); for (const value of secrets.values()) { assert.equal(serialized.includes(value), false); }
 		assert.equal(JSON.stringify(controller.view).includes('42'), false); assert.equal(recordingDialogs, 0);
+	});
+	test('migration retains the active connection and verifies stored credentials before clearing legacy state', async () => {
+		await paired();
+		const previous = structuredClone(metadata());
+		const activeKey = assessmentCredentialKey(previous.credentialId);
+		const olderId = randomUUID();
+		const olderKey = assessmentCredentialKey(olderId);
+		state.set(activeKey, secrets.get(activeKey)!);
+		secrets.delete(activeKey);
+		state.set(olderKey, 'synthetic-older-credential');
+		secrets.set(olderKey, 'synthetic-secure-credential');
+
+		failSecretRead = true;
+		assert.equal(await store.migrateLegacyCredentials(), 2);
+		assert.equal(state.has(activeKey), true);
+		assert.equal(state.has(olderKey), true);
+		await assert.rejects(store.getCredential(previous.credentialId), { code: 'storage' });
+
+		failSecretRead = false;
+		ignoreSecretWrite = true;
+		assert.equal(await store.migrateLegacyCredentials(), 1);
+		assert.equal(state.has(activeKey), true);
+		assert.equal(state.has(olderKey), false);
+		assert.equal(await store.getCredential(olderId), 'synthetic-secure-credential');
+
+		ignoreSecretWrite = false;
+		await controller.dispose(); recording.dispose(); newRecording(); newController();
+		await controller.initialize();
+		assert.equal(controller.view.state, 'paired');
+		assert.deepEqual(metadata(), previous);
+		assert.equal(state.has(activeKey), false);
+		assert.ok(secrets.has(activeKey));
+		assert.equal(await store.migrateLegacyCredentials(), 0);
+	});
+	test('unverified secure writes leave no local pairing and a fresh code can retry', async () => {
+		ignoreSecretWrite = true;
+		await controller.pair('DUMMY-PAIR');
+		assert.equal(controller.view.reason, 'storage');
+		assert.equal(controller.hasUnfinishedConnection, false);
+		assert.equal(state.size, 0);
+
+		ignoreSecretWrite = false;
+		mock.seedInvitation('FRESH-PAIR', '43');
+		await controller.pair('FRESH-PAIR');
+		assert.equal(controller.view.state, 'paired');
+		assert.equal(state.size, 1);
+	});
+	test('credential deletion clears both the secure entry and any pending legacy copy', async () => {
+		const id = randomUUID();
+		const key = assessmentCredentialKey(id);
+		state.set(key, 'synthetic-legacy-credential');
+		secrets.set(key, 'synthetic-secure-credential');
+		await store.deleteCredential(id);
+		assert.equal(state.has(key), false);
+		assert.equal(await store.getCredential(id), undefined);
+		assert.equal(await store.migrateLegacyCredentials(), 0);
 	});
 	test('rejected/unclaimed pairing never creates context or starts recording', async () => {
 		mock.seedInvitation('UNCLAIMED', '43', false); await controller.pair('UNCLAIMED');

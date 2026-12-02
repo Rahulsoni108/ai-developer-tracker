@@ -172,10 +172,11 @@ export class AssessmentController {
 			if (this.archiveIndex.archives.some(item => item.assessmentKey === assessmentArchiveKey(result.connection)) || !validConnection(result.connection) || result.connection.mode !== this.api.mode || !validServerStatus(result.status, result.connection)
 				|| result.status.localRecordingSessionIds.length || !/^[\x21-\x7e]{1,8192}$/.test(result.credential)) { throw new AssessmentApiError('protocol'); }
 			const credentialId = randomUUID();
+			await this.store.putCredential(credentialId, result.credential);
 			this.lastStart = undefined;
 			this.metadata = { version: 1, connection: result.connection, credentialId, phase: 'paired',
 				localRecordingSessionIds: [], serverStatus: result.status, submitRequestId: randomUUID() };
-			await this.store.putCredential(credentialId, result.credential); await this.save('paired');
+			await this.save('paired');
 			this.auth = { connection: result.connection, credential: result.credential }; this.initialized = true; this.set('paired');
 		});
 	}
@@ -315,8 +316,9 @@ export class AssessmentController {
 			const id = this.recording.sessionId;
 			if (id && this.isAssociatedSession(id)) { this.recording.stop(); await this.evidence.flushStopped(id); }
 			await this.authenticate(); await this.call(signal => this.api.revokeCredential!(this.auth!, signal));
+			this.auth = undefined;
 			await this.store.deleteCredential?.(this.metadata.credentialId);
-			this.auth = undefined; await this.save('recovery'); this.set('recovery', 'authentication');
+			await this.save('recovery'); this.set('recovery', 'authentication');
 		}));
 	}
 	/** Explicit local archival only. Authentication failure never invokes this automatically. */
@@ -438,6 +440,7 @@ export class AssessmentController {
 		if (!this.metadata || this.api.mode !== this.metadata.connection.mode) { throw new AssessmentApiError('unavailable'); }
 		await this.loadArchiveIndex();
 		if (this.archiveIndex.archives.some(item => item.archiveId === this.metadata!.credentialId || item.assessmentKey === assessmentArchiveKey(this.metadata!.connection))) { throw new AssessmentApiError('recovery_required'); }
+		this.auth = undefined;
 		const credential = await this.store.getCredential(this.metadata.credentialId);
 		if (!credential || !/^[\x21-\x7e]{1,8192}$/.test(credential)) { throw new AssessmentApiError('authentication'); }
 		this.auth = { connection: this.metadata.connection, credential };
