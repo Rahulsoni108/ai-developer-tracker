@@ -125,7 +125,13 @@ export class EventPersistence implements ActivityWriter {
 			codexContentConsent: context.codexContentConsent,
 			confirmedClaudeSessions: context.confirmedClaudeSessions?.filter(entry => entry.sourceSessionId === validation.event.sourceSessionId
 				&& entry.workspaceId === validation.event.workspaceId).map(entry => ({ ...entry })),
-			claudeContentConsent: context.claudeContentConsent, verifiedToolPaths
+			claudeContentConsent: context.claudeContentConsent,
+			confirmedCursorSessions: context.confirmedCursorSessions?.filter(entry => entry.sourceSessionId === validation.event.sourceSessionId
+				&& entry.workspaceId === validation.event.workspaceId).map(entry => ({ ...entry })),
+			cursorContentConsent: context.cursorContentConsent,
+			confirmedCopilotSessions: context.confirmedCopilotSessions?.filter(entry => entry.sourceSessionId === validation.event.sourceSessionId
+				&& entry.workspaceId === validation.event.workspaceId).map(entry => ({ ...entry })),
+			copilotContentConsent: context.copilotContentConsent, verifiedToolPaths
 		} : undefined;
 		if (!uploadContext) { return this.rejectPrivateEvent(context, [proofOversized ? 'processing_limit' : 'filter_failed']); }
 		const snapshot = JSON.stringify(validation.event);

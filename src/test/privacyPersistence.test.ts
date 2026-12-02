@@ -9,7 +9,7 @@ import { createTwoFilesPatch } from 'diff';
 import { setImmediate } from 'node:timers/promises';
 import { AsyncLocalEventQueue } from '../asyncLocalEventQueue';
 import { EventPersistence, EventPersistenceError, type PersistenceDiagnostic } from '../eventPersistence';
-import { createChangeEvent, createCodexEvent, createFileEvent, createRelationshipEvent, validateEvent,
+import { createChangeEvent, createCodexEvent, createCopilotEvent, createCursorEvent, createFileEvent, createRelationshipEvent, validateEvent,
 	type CodexEventType, type TrackerEvent } from '../eventSchema';
 import { JsonlWriter } from '../jsonlWriter';
 import { PrivacyFilter, type PrivacyContext } from '../privacyFilter';
@@ -31,6 +31,7 @@ suite('Privacy-filtered event persistence', () => {
 	let confirmed: boolean;
 	let contentConsent: boolean;
 	let consent: boolean;
+	let ideChatConsent: boolean;
 	let consentRequests: number;
 	let diagnostics: PersistenceDiagnostic[];
 	const storage = () => ({ scheme: 'file', fsPath: join(root, 'global-storage') });
@@ -50,7 +51,9 @@ suite('Privacy-filtered event persistence', () => {
 			payload: { relativePath: 'src/app.ts', beforeHash: hash(before), afterHash: hash(after), changeReason: 'edit',
 				diff: createTwoFilesPatch('before', 'after', before, after) } });
 	const scopes = () => ({ approvedWorkspaceIds: [workspaceId],
-		confirmedCodexSessions: confirmed ? [{ sourceSessionId, workspaceId }] : [], codexContentConsent: contentConsent });
+		confirmedCodexSessions: confirmed ? [{ sourceSessionId, workspaceId }] : [], codexContentConsent: contentConsent,
+		confirmedCursorSessions: ideChatConsent ? [{ sourceSessionId, workspaceId }] : [], cursorContentConsent: ideChatConsent,
+		confirmedCopilotSessions: ideChatConsent ? [{ sourceSessionId, workspaceId }] : [], copilotContentConsent: ideChatConsent });
 	async function mirror(): Promise<SafeEventDiagnostic[]> {
 		const text = await readFile(jsonl.filePath, 'utf8').catch(() => '');
 		return text.trim() ? text.trim().split('\n').map(line => JSON.parse(line)) : [];
@@ -59,12 +62,37 @@ suite('Privacy-filtered event persistence', () => {
 		root = await mkdtemp(join(tmpdir(), 'ai-privacy-persistence-'));
 		queue = await openTestWorkerQueue(storage(), []);
 		jsonl = new JsonlWriter(join(root, 'debug', 'events.v1.jsonl'));
-		confirmed = true; contentConsent = true; consent = true; consentRequests = 0; diagnostics = [];
+		confirmed = true; contentConsent = true; consent = true; ideChatConsent = false; consentRequests = 0; diagnostics = [];
 		recording = new RecordingController({ text: '', tooltip: undefined, command: undefined, show() {}, dispose() {} },
 			async () => { consentRequests++; return consent; });
 		writer = new EventPersistence(queue, jsonl, reason => diagnostics.push(reason));
 		writer.attachRecording(recording, scopes);
 		await recording.start();
+	});
+
+	test('durable approvals preserve only the confirmed Cursor and Copilot session scope', async () => {
+		const base = { sessionId: recording.sessionId!, sourceSessionId, workspaceId, attribution: 'unknown' as const, eventType: 'ai.prompt.submitted' as const };
+		const cursor = createCursorEvent({ ...base, payload: { text: 'Synthetic Cursor prompt', sourceRecord: {
+			...sourceRecord, sourceFileReference: 'cursor-file:' + 'a'.repeat(64), recordType: 'cursor_prompt'
+		} } });
+		const copilot = createCopilotEvent({ ...base, payload: { text: 'Synthetic Copilot prompt', sourceRecord: {
+			...sourceRecord, sourceFileReference: 'copilot-file:' + 'a'.repeat(64), recordType: 'copilot_turn'
+		} } });
+		await assert.rejects(writer.write(cursor), EventPersistenceError);
+		await assert.rejects(writer.write(copilot), EventPersistenceError);
+		ideChatConsent = true;
+		await writer.write(cursor);
+		await writer.write(copilot);
+		const cursorProof = await writer.resolveUploadPrivacyContext(cursor);
+		const copilotProof = await writer.resolveUploadPrivacyContext(copilot);
+		assert.deepEqual(cursorProof?.confirmedCursorSessions, [{ sourceSessionId, workspaceId }]);
+		assert.deepEqual(copilotProof?.confirmedCopilotSessions, [{ sourceSessionId, workspaceId }]);
+		assert.equal(cursorProof?.cursorContentConsent, true);
+		assert.equal(copilotProof?.copilotContentConsent, true);
+		await assert.rejects(writer.write({ ...cursor, eventId: randomUUID(), sourceSessionId: 'unapproved-chat' }), EventPersistenceError);
+		ideChatConsent = false;
+		await assert.rejects(writer.write({ ...copilot, eventId: randomUUID() }), EventPersistenceError);
+		assert.equal(await queue.getPendingCount(), 2);
 	});
 	teardown(async () => {
 		const session = recording.sessionId; recording.stop(); await writer.completeSession(session); await writer.close();

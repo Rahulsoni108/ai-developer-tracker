@@ -101,16 +101,17 @@ suite('Cursor Capture Controller', () => {
 		assert.ok(capture.getReader());
 		assert.ok(capture.getParser());
 
-		// Inject new generation into state.vscdb
+		// Let the reader establish a baseline before adding a prompt.
+		await new Promise(r => setTimeout(r, 50));
 		const db = new DatabaseSync(stateDbPath);
-		const genUUID = randomUUID();
 		const update = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
+		update.run('aiService.prompts', JSON.stringify([{ text: 'Add an endpoint' }]));
 		update.run(
 			'aiService.generations',
 			JSON.stringify([
 				{
 					unixMs: Date.now() + 50,
-					generationUUID: genUUID,
+					generationUUID: randomUUID(),
 					type: 'composer',
 					textDescription: 'Add user authentication endpoint'
 				}
@@ -122,9 +123,9 @@ suite('Cursor Capture Controller', () => {
 		await new Promise(r => setTimeout(r, 100));
 
 		assert.equal(writer.written.length, 1);
-		assert.equal(writer.written[0].eventType, 'ai.response.completed');
+		assert.equal(writer.written[0].eventType, 'ai.prompt.submitted');
 		assert.equal(writer.written[0].source, 'cursor');
-		assert.equal(writer.written[0].sourceSessionId, genUUID);
+		assert.equal(writer.written[0].sourceSessionId, 'hash-test-ws');
 
 		// The production writer receives fixture-only source approval to isolate workspace identity.
 		const approvedEvents: unknown[] = [];
@@ -132,7 +133,7 @@ suite('Cursor Capture Controller', () => {
 			{ write: async () => {}, flush: async () => {} }, undefined, { context: () => ({
 				recordingActive: recording.isRecording, sessionId: recording.sessionId!, approvedWorkspaceIds: [workspaceId],
 				confirmedCodexSessions: [], codexContentConsent: false,
-				confirmedCursorSessions: [{ sourceSessionId: genUUID, workspaceId }], cursorContentConsent: true
+				confirmedCursorSessions: [{ sourceSessionId: 'hash-test-ws', workspaceId }], cursorContentConsent: true
 			}) });
 		try {
 			assert.equal(capture.getDiscovery()?.workspaceId, 'hash-test-ws');

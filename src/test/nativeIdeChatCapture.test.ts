@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { RecordingController } from '../recording';
+import { NativeIdeChatCapture } from '../nativeIdeChatCapture';
+import { cursorChats, copilotChats } from '../nativeIdeChatSources';
+import { validateEvent, type TrackerEvent } from '../eventSchema';
+
+const workspaceId = 'a'.repeat(64);
+const start = Date.parse('2030-01-01T10:00:00.000Z');
+const line = (value: object) => JSON.stringify(value) + '\n';
+
+suite('Native IDE chat capture', () => {
+	let temporary: string;
+	setup(async () => { temporary = await mkdtemp(join(await realpath(tmpdir()), 'assessment-native-ide-')); });
+	teardown(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+	test('Cursor ties prompts and real completed replies to the exact approved chat and stops on withdrawal', async () => {
+		const path = join(temporary, 'state.vscdb');
+		const db = new DatabaseSync(path);
+		db.exec(`CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER,
+			lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER, value TEXT);
+			CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);`);
+		const selected = randomUUID();
+		const other = randomUUID();
+		const insert = db.prepare('INSERT INTO composerHeaders VALUES (?, ?, ?, ?, ?, ?, ?)');
+		insert.run(selected, 'ide-workspace', start - 100, start, 0, 0, 'unparsed private header');
+		insert.run(other, 'ide-workspace', start - 200, start - 1, 0, 0, 'another private header');
+		insert.run(randomUUID(), 'unrelated-workspace', start - 10, start, 0, 0, '');
+		insert.run(randomUUID(), 'ide-workspace', start - 10, start, 0, 1, '');
+		const save = db.prepare('INSERT OR REPLACE INTO cursorDiskKV VALUES (?, ?)');
+		const headers = new Map<string, object>();
+		const bubble = (chat: string, type: number, timestamp: number, data: object,
+			grouping: { visibleReply?: boolean; turnDurationMs?: number } = {}, id = randomUUID()) => {
+			const createdAt = new Date(timestamp).toISOString();
+			save.run(`bubbleId:${chat}:${id}`, JSON.stringify({ bubbleId: id, type, createdAt, ...data }));
+			if (chat === selected) {
+				headers.set(id, { bubbleId: id, type, createdAt, grouping: { isRenderable: true,
+					isKeptFinalAiVisibleOutsideWorkedForGroup: grouping.visibleReply, turnDurationMs: grouping.turnDurationMs } });
+			}
+			return id;
+		};
+		const storeState = (status: string, generatingBubbleIds: string[] = []) => {
+			save.run('composerData:' + selected, JSON.stringify({ status, generatingBubbleIds, fullConversationHeadersOnly: [...headers.values()] }));
+		};
+		save.run('composerData:' + other, 'this content must never be parsed');
+		bubble(selected, 1, start - 10, { text: 'past prompt' });
+		bubble(selected, 2, start - 3, { text: 'past answer' }, { visibleReply: true });
+		storeState('completed');
+
+		const chats = await cursorChats(path, 'ide-workspace', workspaceId);
+		assert.deepEqual(chats.map(chat => chat.identity.sourceSessionId), [selected, other]);
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		await recording.start();
+		const id = recording.sessionId!;
+		const events: TrackerEvent[] = [];
+		const notices: string[] = [];
+		let allowed = true;
+		let now = start;
+		let reads = 0;
+		const capture = new NativeIdeChatCapture(recording, { write: async event => {
+			assert.equal(validateEvent(event).valid, true);
+			events.push(event);
+		}, flush: async () => {} }, {
+			permits: () => allowed, enrollNative: async (identity, confirm, provider) => {
+				assert.equal(provider, 'cursor');
+				assert.deepEqual(identity, chats[0].identity);
+				return await confirm('Synthetic approval') ? new Date(start).toISOString() : undefined;
+			}
+		}, (_, state) => notices.push(state), () => now);
+		const chat = { ...chats[0], read: async (since: number) => { reads++; return chats[0].read(since); } };
+		try {
+			await capture.connect(id, chat, async () => false);
+			await capture.poll();
+			assert.equal(reads, 0);
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), []);
+			await capture.connect(id, chat, async () => true);
+			assert.equal(reads, 1);
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), [{ sourceSessionId: selected, workspaceId }]);
+			assert.deepEqual(notices, ['initializing', 'declined', 'initializing', 'ready']);
+			assert.equal(events.length, 0);
+
+			now = start + 20;
+			bubble(selected, 1, start + 1, { text: 'new prompt' });
+			bubble(other, 1, start + 2, { text: 'private unrelated prompt' });
+			bubble(selected, 2, start + 3, { textDescription: 'generated summary', completedAtMs: start + 5 });
+			bubble(selected, 2, start + 4, { text: 'internal progress text' });
+			const stream = bubble(selected, 2, start + 5, { text: 'still streaming' }, { visibleReply: true });
+			storeState('generating', [stream]);
+			await capture.poll();
+			assert.deepEqual(events.map(event => event.eventType), ['ai.prompt.submitted']);
+
+			now = start + 40;
+			bubble(selected, 2, start + 5, { text: 'final answer', allThinkingBlocks: ['private reasoning'] }, { visibleReply: true }, stream);
+			storeState('completed');
+			await capture.poll();
+			await capture.poll();
+			assert.deepEqual(events.map(event => [event.sourceSessionId, event.eventType, 'text' in event.payload ? event.payload.text : null]),
+				[[selected, 'ai.prompt.submitted', 'new prompt'], [selected, 'ai.response.completed', 'final answer']]);
+
+			bubble(selected, 1, start + 41, { text: 'next prompt' });
+			bubble(selected, 2, start + 42, { text: 'interrupted reply' }, { visibleReply: true });
+			now = start + 45;
+			storeState('aborted');
+			await capture.poll();
+			assert.equal(events.filter(event => event.eventType === 'ai.response.completed').length, 1);
+
+			const quick = bubble(selected, 1, start + 46, { text: 'quick prompt' });
+			bubble(selected, 2, start + 47, { text: 'quick final answer' }, { visibleReply: true, turnDurationMs: 1 });
+			bubble(selected, 1, start + 50, { text: 'another prompt' });
+			const unfinished = bubble(selected, 2, start + 51, { text: 'unfinished answer' }, { visibleReply: true });
+			now = start + 55;
+			storeState('generating', [unfinished]);
+			await capture.poll();
+			assert.deepEqual(events.flatMap(event => event.eventType === 'ai.response.completed' && 'text' in event.payload
+				? [[event.payload.messageId, event.payload.text]] : []).slice(1), [[quick, 'quick final answer']]);
+
+			allowed = false;
+			const readsBeforeWithdrawal = reads;
+			await capture.poll();
+			assert.equal(reads, readsBeforeWithdrawal);
+			assert.equal(notices.at(-1), 'interrupted');
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), []);
+		} finally {
+			capture.dispose();
+			recording.dispose();
+			db.close();
+		}
+	});
+
+	test('Copilot verifies the selected log and captures only new visible completed turns', async () => {
+		const directory = join(temporary, 'chatSessions');
+		await mkdir(directory);
+		const selected = randomUUID();
+		const other = randomUUID();
+		const path = join(directory, selected + '.jsonl');
+		const snapshot = { kind: 0, v: { version: 3, sessionId: selected, creationDate: start - 10, requests: [
+			{ requestId: 'past', timestamp: start, message: { text: 'previous question' }, response: ['previous answer'], modelState: { value: 1 } }
+		] } };
+		await writeFile(path, line(snapshot));
+		await writeFile(join(directory, other + '.jsonl'), 'invalid content in an unselected chat\n');
+		const chats = await copilotChats(directory, workspaceId);
+		assert.equal(chats.length, 2);
+		const chat = chats.find(candidate => candidate.identity.sourceSessionId === selected)!;
+		assert.deepEqual(await chat.read(start), []);
+		await appendFile(path, line({ kind: 2, k: ['requests'], v: [
+			{ requestId: 'new', timestamp: start + 1, message: { text: 'new question' }, modelState: { value: 0 }, response: [
+				{ value: 'visible ' }, { kind: 'thinking', value: 'private reasoning' }, { kind: 'toolInvocationSerialized', value: 'tool output' }
+			] },
+			{ requestId: 'cancelled', timestamp: start + 3, response: [{ value: 'cancelled text' }], modelState: { value: 2 } },
+			{ requestId: 'hidden', timestamp: start + 3, message: 'hidden question', hiddenFromTranscript: true }
+		] }));
+		assert.deepEqual(await chat.read(start), [{ id: 'new', role: 'prompt', text: 'new question', timestampMs: start + 1 }]);
+		await appendFile(path, line({ kind: 2, k: ['requests', 1, 'response'], v: [{ value: 'answer' }] })
+			+ line({ kind: 1, k: ['requests', 1, 'modelState'], v: { value: 1 } })
+			+ '{"kind":1,');
+		assert.deepEqual(await chat.read(start), [{ id: 'new', role: 'prompt', text: 'new question', timestampMs: start + 1 },
+			{ id: 'new', role: 'response', text: 'visible answer', timestampMs: start + 1 }]);
+		await writeFile(path, line({ ...snapshot, v: { ...snapshot.v, sessionId: other } }));
+		await assert.rejects(chat.read(start), /cannot be verified/);
+	});
+});

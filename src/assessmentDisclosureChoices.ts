@@ -1,4 +1,4 @@
-import type { DisclosureCategory, DisclosureSource } from './assessmentDisclosure';
+import { DISCLOSURE_SOURCE_LABELS, type DisclosureCategory, type DisclosureSource } from './assessmentDisclosure';
 import type { DisclosureSelection } from './assessmentDisclosureConsent';
 
 export const DISCLOSURE_NOTICE = 'assessment-disclosure.v1 — Selected assessment evidence may be visible to the authorized recruiter who owns this job, solely for assessment review. Recording, upload and disclosure are separate choices. No training, scoring or blanket surveillance. New eligible events may receive protocol-2 capture-time disclosure authorization. Raw recruiter content APIs remain unavailable in this release. Existing events cannot acquire disclosure permission.';
@@ -21,7 +21,7 @@ export async function chooseDisclosure(ui: DisclosureChoiceUI, scope: { workspac
 	if (categories.some(c => c !== 'code_changes')) {
 		const eligible = scope.sources.filter(s => workspaceIds.includes(s.workspaceId));
 		if (!eligible.length) { throw new Error('source_selection_required'); }
-		const selected = await ui.select('Choose already confirmed, content-approved AI sessions', eligible.map((s, i) => ({ label: `${s.session.source === 'codex' ? 'Codex' : 'Claude Code'} session ${i + 1}`, value: s.session, picked: false })));
+		const selected = await ui.select('Choose already confirmed, content-approved AI sessions', eligible.map((s, i) => ({ label: `${DISCLOSURE_SOURCE_LABELS[s.session.source]} session ${i + 1}`, value: s.session, picked: false })));
 		if (!selected?.length) { return undefined; } sourceSessions = selected;
 	}
 	if (!await ui.confirm(DISCLOSURE_NOTICE)) { return undefined; }

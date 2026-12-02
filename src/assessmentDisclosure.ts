@@ -5,7 +5,7 @@ import { validOrigin } from './evidenceApproval';
 export const DISCLOSURE_VERSION = 'assessment-disclosure.v1';
 export const DISCLOSURE_CATEGORIES = ['ai_interactions', 'code_changes', 'tool_activity'] as const;
 export type DisclosureCategory = typeof DISCLOSURE_CATEGORIES[number];
-export interface DisclosureSource { source: 'codex' | 'claude'; source_session_id: string }
+export interface DisclosureSource { source: 'codex' | 'claude' | 'cursor' | 'copilot'; source_session_id: string }
 export interface DisclosureRequest {
 	request_id: string; local_recording_session_id: string; upload_consent_id: string;
 	approval_action: 'approve_recruiter_disclosure'; consent_version: typeof DISCLOSURE_VERSION;
@@ -30,10 +30,13 @@ const uuid = (v: unknown): v is string => isUuid(v) && v === v.toLowerCase();
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const keys = (v: object, names: string[]) => Object.keys(v).every(k => names.includes(k));
 const list = (v: unknown, max: number, valid: (v: unknown) => boolean): v is unknown[] => Array.isArray(v) && v.length > 0 && v.length <= max && v.every(valid) && new Set(v).size === v.length;
+export const DISCLOSURE_SOURCE_LABELS: Record<DisclosureSource['source'], string> = {
+	codex: 'Codex', claude: 'Claude Code', cursor: 'Cursor', copilot: 'GitHub Copilot'
+};
 export const disclosureSourceKey = (v: DisclosureSource): string => JSON.stringify([v.source, v.source_session_id]);
 export function validDisclosureSources(v: unknown): v is DisclosureSource[] {
 	return Array.isArray(v) && v.length <= 32 && v.every(s => object(s) && keys(s, ['source', 'source_session_id'])
-		&& ['codex', 'claude'].includes(s.source as string) && typeof s.source_session_id === 'string'
+		&& ['codex', 'claude', 'cursor', 'copilot'].includes(s.source as string) && typeof s.source_session_id === 'string'
 		&& s.source_session_id.length > 0 && s.source_session_id.length <= 256 && s.source_session_id.trim() === s.source_session_id
 		&& !/[\x00-\x1f\x7f]/.test(s.source_session_id)) && new Set(v.map(disclosureSourceKey)).size === v.length;
 }

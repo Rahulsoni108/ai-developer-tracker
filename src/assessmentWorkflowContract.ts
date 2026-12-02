@@ -2,7 +2,7 @@ import { canonicalSha256 } from './canonicalJson';
 import { isUuid } from './eventSchema';
 import { validAssessmentProcessorPolicy, type AssessmentProcessorPolicy } from './processorPolicy';
 import { exactObject } from './railsControlResponse';
-import { validDisclosureRequest, type DisclosureRequest } from './assessmentDisclosure';
+import { DISCLOSURE_SOURCE_LABELS, validDisclosureRequest, type DisclosureCategory, type DisclosureRequest } from './assessmentDisclosure';
 import { validConsentRequest, type EvidenceConsentRequest } from './evidenceConsent';
 import { validProcessingRequest, type ProcessingRequest } from './processingConsent';
 
@@ -43,18 +43,18 @@ export function validWorkflowStartBundle(value: unknown): value is WorkflowStart
 /** Proposed capability. Existing Rails versions must never be treated as supporting it. */
 export const WORKFLOW_CONSENT_VERSION = 'assessment-workflow.v1';
 export const WORKFLOW_SOURCE_MODE = 'extension_launched_only';
-export const WORKFLOW_PROVIDERS = ['claude', 'codex'] as const;
+export const LAUNCHED_WORKFLOW_PROVIDERS = ['claude', 'codex'] as const;
+export const WORKFLOW_PROVIDERS = [...LAUNCHED_WORKFLOW_PROVIDERS, 'cursor', 'copilot'] as const;
 export type WorkflowProvider = typeof WORKFLOW_PROVIDERS[number];
-const ADVERTISED_WORKFLOW_PROVIDERS = [...WORKFLOW_PROVIDERS, 'cursor', 'copilot'] as const;
+export function workflowSourceCategories(provider: WorkflowProvider): DisclosureCategory[] {
+	return provider === 'cursor' || provider === 'copilot' ? ['ai_interactions'] : ['ai_interactions', 'tool_activity'];
+}
 export interface WorkflowPolicy {
 	consent_version: typeof WORKFLOW_CONSENT_VERSION;
 	source_mode: typeof WORKFLOW_SOURCE_MODE;
 	providers: WorkflowProvider[];
 	processor_policy: AssessmentProcessorPolicy;
 }
-export type AdvertisedWorkflowPolicy = Omit<WorkflowPolicy, 'providers'> & {
-	providers: (typeof ADVERTISED_WORKFLOW_PROVIDERS)[number][];
-};
 export interface WorkflowStartRequest {
 	request_id: string;
 	local_recording_session_id: string;
@@ -79,14 +79,11 @@ function validProviders<Provider extends string>(value: unknown, allowed: readon
 }
 
 /** Authentication/TLS must establish the origin; a policy digest alone is not server authentication. */
-export function validAdvertisedWorkflowPolicy(value: unknown, codingSessionId: string): value is AdvertisedWorkflowPolicy {
+export function validWorkflowPolicy(value: unknown, codingSessionId: string): value is WorkflowPolicy {
 	return exactObject(value, ['consent_version', 'source_mode', 'providers', 'processor_policy'])
 		&& value.consent_version === WORKFLOW_CONSENT_VERSION && value.source_mode === WORKFLOW_SOURCE_MODE
-		&& validProviders(value.providers, ADVERTISED_WORKFLOW_PROVIDERS) && validAssessmentProcessorPolicy(value.processor_policy)
+		&& validProviders(value.providers, WORKFLOW_PROVIDERS) && validAssessmentProcessorPolicy(value.processor_policy)
 		&& value.processor_policy.coding_session_id === codingSessionId && value.processor_policy.evaluation_enabled;
-}
-export function validWorkflowPolicy(value: unknown, codingSessionId: string): value is WorkflowPolicy {
-	return validAdvertisedWorkflowPolicy(value, codingSessionId) && validProviders(value.providers, WORKFLOW_PROVIDERS);
 }
 export function validWorkflowStartRequest(value: unknown): value is WorkflowStartRequest {
 	return exactObject(value, ['request_id', 'local_recording_session_id', 'consent_version', 'approval_action',
@@ -124,8 +121,8 @@ export function workflowConsentNotice(policy: WorkflowPolicy, codingSessionId: s
 	const processor = policy.processor_policy;
 	return `This assessment will record file activity, initial code baselines and code changes in ${workspaceCount} approved workspace folder(s). `
 		+ `Privacy-filtered evidence will be encrypted locally and uploaded to ${hostname}. `
-		+ `New assessment sessions launched through the tracker for ${policy.providers.join(' and ')} may record your prompts, visible responses and tool activity while recording is active. `
-		+ 'Codex itself may retain plaintext provider transcripts in its private launch directory; the tracker event queue remains encrypted. Sign-in through the OS credential store may be required. '
+		+ `Available AI providers for this assessment: ${policy.providers.map(provider => DISCLOSURE_SOURCE_LABELS[provider]).join(', ')}. Native chats require a separate confirmation for the selected session. `
+		+ (policy.providers.includes('codex') ? 'Codex may retain plaintext transcripts in its private launch directory. Sign-in through the OS credential store may be required. ' : '')
 		+ 'Unrelated chats, previous conversation history, private reasoning and system/developer instructions are excluded. Native chats without verified assessment linkage are not automatically included.\n\n'
 		+ 'Authorized job-owning recruiters may review permitted AI interactions, code changes and tool activity for assessment review. '
 		+ `Separately, ${processor.processor.name} (${processor.processor_scope.model}) may process permitted evidence for assessment performance evaluation using an external AI service. `
@@ -140,7 +137,7 @@ export function validWorkflowSourceBundle(value: unknown): value is WorkflowSour
  if (!exactObject(value, ['intent', 'disclosure', 'processing']) || !validWorkflowSourceRequest(value.intent)
   || !validDisclosureRequest(value.disclosure as DisclosureRequest) || !validProcessingRequest(value.processing)) { return false; }
  const disclosure = value.disclosure as DisclosureRequest; const processing = value.processing;
- return canonicalSha256([...disclosure.categories].sort()) === canonicalSha256(['ai_interactions', 'tool_activity'])
+ return canonicalSha256([...disclosure.categories].sort()) === canonicalSha256(workflowSourceCategories(value.intent.source))
   && canonicalSha256(disclosure.approved_workspace_ids) === canonicalSha256([value.intent.workspace_id])
   && canonicalSha256(disclosure.approved_source_sessions) === canonicalSha256([{ source: value.intent.source, source_session_id: value.intent.source_session_id }])
   && ['local_recording_session_id', 'upload_consent_id', 'categories', 'approved_workspace_ids', 'approved_source_sessions'].every(key =>

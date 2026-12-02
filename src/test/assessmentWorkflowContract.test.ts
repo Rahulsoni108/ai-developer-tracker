@@ -6,7 +6,7 @@ import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { canonicalSha256 } from '../canonicalJson';
 import { type AssessmentProcessorPolicy } from '../processorPolicy';
-import { validAdvertisedWorkflowPolicy, validWorkflowPolicy, validWorkflowStartRequest, validWorkflowSourceRequest, workflowIntentDigest, workflowConsentNotice,
+import { validWorkflowPolicy, validWorkflowStartRequest, validWorkflowSourceRequest, workflowIntentDigest, workflowConsentNotice,
 	WORKFLOW_CONSENT_VERSION, validWorkflowStartBundle, type WorkflowPolicy, type WorkflowStartRequest } from '../assessmentWorkflowContract';
 
 function policy(): WorkflowPolicy {
@@ -96,13 +96,12 @@ suite('Assessment workflow contract foundation', () => {
 		const tampered = policy(); tampered.processor_policy.processor_scope.model = 'other';
 		assert.equal(validWorkflowPolicy(tampered, '42'), false);
 	});
-	test('additional Rails providers are accepted only in the advertised policy', () => {
+	test('accepts known native providers in workflow policies and intents', () => {
 		const advertised = { ...policy(), providers: ['claude', 'codex', 'cursor', 'copilot'] };
-		assert.ok(validAdvertisedWorkflowPolicy(advertised, '42'));
-		assert.equal(validAdvertisedWorkflowPolicy({ ...advertised, providers: ['codex', 'unknown'] }, '42'), false);
-		assert.equal(validAdvertisedWorkflowPolicy({ ...advertised, providers: ['cursor', 'cursor'] }, '42'), false);
-		assert.equal(validWorkflowPolicy(advertised, '42'), false);
-		assert.equal(validWorkflowStartRequest({ ...request(), providers: ['claude', 'cursor'] }), false);
+		assert.ok(validWorkflowPolicy(advertised, '42'));
+		assert.equal(validWorkflowPolicy({ ...advertised, providers: ['codex', 'unknown'] }, '42'), false);
+		assert.equal(validWorkflowPolicy({ ...advertised, providers: ['cursor', 'cursor'] }, '42'), false);
+		assert.ok(validWorkflowStartRequest({ ...request(), providers: ['claude', 'cursor'] }));
 	});
 	test('start intent has no ownership, timestamp or blanket privacy bypass fields', () => {
 		const good = request(); assert.ok(validWorkflowStartRequest(good));

@@ -95,17 +95,17 @@ export class CursorEventParser {
 	}
 
 	/**
-	 * Parse and write a Cursor generation event (ai.response.completed and/or ai.prompt.submitted).
+	 * Write a completed reply when response text is available.
 	 */
 	async handleGeneration(generation: CursorGenerationRecord): Promise<CursorActivityEvent | undefined> {
 		if (this.disposed) {
 			return undefined;
 		}
 
-		// Use textDescription or responseSnippet
-		const rawText = (generation.textDescription || generation.responseSnippet || `Cursor ${generation.type} generation`).trim();
+		const rawText = generation.responseSnippet?.trim();
+		if (!rawText) { return undefined; }
 		const sanitizedText = this.sanitizeText(rawText);
-		const sourceSessionId = generation.generationUUID;
+		const sourceSessionId = this.options.sourceSessionId ?? this.options.workspaceId;
 		const sourceRef = 'cursor-file:' + digest(sourceSessionId);
 		const byteLen = Buffer.byteLength(sanitizedText, 'utf8');
 
@@ -118,7 +118,6 @@ export class CursorEventParser {
 			recordType: 'cursor_generation'
 		};
 
-		// If generation has prompt textDescription, we map to ai.response.completed
 		const event = createCursorEvent({
 			eventType: 'ai.response.completed',
 			sessionId: this.options.recordingSessionId,

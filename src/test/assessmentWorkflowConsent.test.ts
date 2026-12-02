@@ -10,7 +10,7 @@ import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
 import { validWorkflowStartBundle, validWorkflowSourceBundle, type WorkflowPolicy, type WorkflowProvider } from '../assessmentWorkflowContract';
-import { validNativeSourceBundle, nativeIdentityDigest, NATIVE_SESSION_VERSION } from '../assessmentNativeSession';
+import { validNativeSourceBundle, nativeIdentityDigest, NATIVE_SESSION_VERSION, NATIVE_IDE_SESSION_VERSION, type NativeIdeProvider } from '../assessmentNativeSession';
 import { PROCESSING_DISPATCH_LIMITATIONS } from '../processorPolicy';
 import { NativeCodexCapture } from '../nativeCodexCapture';
 import { EventPersistence } from '../eventPersistence';
@@ -49,6 +49,7 @@ suite('Explicit workflow consent integration', () => {
  let processing: Map<string,{ request: ProcessingRequest; receipt: Record<string,unknown> }>;
  let workspaceIds: string[]; let mutation: ((value: unknown) => unknown) | undefined;
  let availableProviders: WorkflowProvider[]; let consentNotice: string | undefined;
+ let nativeIde: NativeIdeProvider[]; let ideCapability: boolean;
  let nativeSupported: boolean; let nativeSources: { sourceSessionId: string; workspaceId: string }[];
  let refreshFailures: WorkflowRefreshFailure[]; let refreshHttpStatus: number | undefined; let diagnosticThrows: boolean;
  let processingLedger: AssessmentProcessingConsent;
@@ -87,22 +88,27 @@ suite('Explicit workflow consent integration', () => {
  }
  const transport: UploadTransport = { send: async request => {
   assert.equal(request.endpoint.origin, origin); assert.equal(request.token, auth.credential);
-  const path = request.endpoint.pathname.split('/').at(-1)!; requests.push(path);
+  const path = request.endpoint.pathname.endsWith('/session_capabilities/v2') ? 'session_capabilities/v2' : request.endpoint.pathname.split('/').at(-1)!;
+  requests.push(path);
   if (path === 'status') { onRefreshRequest?.(); }
   if (path === 'status' && refreshHttpStatus) { return { status: refreshHttpStatus, headers: {}, contentType: 'application/json', body: '{"error":"Synthetic denial"}' }; }
   if (path === fail) { throw new Error('Synthetic network failure'); }
   const body = request.body ? JSON.parse(request.body) : {};
   if (path === 'policy') { assert.equal(request.method, 'GET'); return json(policy()); }
-  if (path === 'session_capabilities') { return nativeSupported ? json({ authorization_version: NATIVE_SESSION_VERSION, coding_session_id: '42', server_time: START,
-   modes: { extension_launched: ['codex','claude'], native_confirmed: ['codex'] }, requires_explicit_confirmation: true, prospective_only: true })
-   : { status: 404, headers: {}, contentType: 'application/json', body: '{"error":"Unavailable"}' }; }
+  if (path.startsWith('session_capabilities')) {
+   const v2 = path === 'session_capabilities/v2';
+   return (v2 ? ideCapability : nativeSupported) ? json({ authorization_version: v2 ? NATIVE_IDE_SESSION_VERSION : NATIVE_SESSION_VERSION,
+    coding_session_id: '42', server_time: START, modes: { extension_launched: ['codex','claude'], native_confirmed: v2 ? ['codex', 'cursor', 'copilot'] : ['codex'] },
+    requires_explicit_confirmation: true, prospective_only: true })
+    : { status: 404, headers: {}, contentType: 'application/json', body: '{"error":"Unavailable"}' };
+  }
   if (path === 'start') {
    assert.ok(validWorkflowStartBundle(body)); initial = body; addScopes(body); status = { ...status, state: 'active', startedAt: START, deadline: END, localRecordingSessionIds: [...status.localRecordingSessionIds, body.intent.local_recording_session_id] };
    return json(response(body));
   }
   if (path === 'sources') { assert.ok(validWorkflowSourceBundle(body)); addScopes(body); return json(response(body)); }
   if (path === 'native_sources') { assert.ok(validNativeSourceBundle(body)); assert.equal(nativeIdentityDigest('42', body), body.intent.identity_digest); addScopes(body);
-   return json({ authorization_version: NATIVE_SESSION_VERSION, connection_mode: 'native_confirmed', identity_digest: body.intent.identity_digest, authorization: response(body) }); }
+   return json({ authorization_version: body.intent.authorization_version, connection_mode: 'native_confirmed', identity_digest: body.intent.identity_digest, authorization: response(body) }); }
   if (path === 'status') { assert.deepEqual(body, { workflow_consent_id: initial!.intent.request_id }); return json(response(initial!)); }
   if (request.method === 'DELETE') {
    revoked = true; for (const d of disclosures) { d.receipt.state = 'revoked'; d.receipt.revoked_at = START; d.receipt.upload_scope_state = 'revoked'; }
@@ -114,7 +120,7 @@ suite('Explicit workflow consent integration', () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-'))); queue = await openTestWorkerQueue({ scheme: 'file', fsPath: root }, []);
   secrets = new Map(); memory = new Map(); accepted = true; dialogs = 0; oldUploadDialogs = 0; requests = []; initial = undefined;
   uploadId = randomUUID(); revoked = false; windowsClosed = false; disclosures = []; processing = new Map(); workspaceIds = [W]; mutation = undefined; fail = undefined; nativeSupported = false; nativeSources = [];
-  availableProviders = ['claude', 'codex']; consentNotice = undefined;
+  availableProviders = ['claude', 'codex']; consentNotice = undefined; nativeIde = []; ideCapability = false;
   refreshFailures = []; refreshHttpStatus = undefined; diagnosticThrows = false;
   refreshClock = undefined; onRefreshRequest = undefined;
   auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: END }, credential: 'adt_ext_' + 'a'.repeat(43) };
@@ -129,7 +135,7 @@ suite('Explicit workflow consent integration', () => {
    (identity, state) => processingLedger.acceptWorkflowReceipt({ auth: identity, localSessionIds: controller.associatedRecordingSessionIds,
     currentRecording: state.request.local_recording_session_id, current: () => controller.isAssociatedSession(state.request.local_recording_session_id) && !controller.view.archiving }, state),
    undefined, async () => [...availableProviders], diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
-   () => refreshClock ? refreshClock() : process.hrtime.bigint());
+   () => refreshClock ? refreshClock() : process.hrtime.bigint(), () => nativeIde);
   const api: AssessmentApiClient = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
    startOrResume: async () => { throw new Error('Legacy start must not be called'); }, submit: async () => { throw new Error('Not a finalization test'); } };
   const store = new AssessmentConnectionStore({ get: <T>(key: string, fallback?: T) => (memory.get(key) ?? fallback) as T,
@@ -159,8 +165,41 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
   assert.deepEqual(requests, ['policy', 'session_capabilities', 'start']);
   assert.deepEqual(initial?.intent.providers, ['claude']);
-  assert.match(consentNotice ?? '', /tracker for claude may record/);
+  assert.match(consentNotice ?? '', /Available AI providers for this assessment: Claude Code/);
   assert.doesNotMatch(consentNotice ?? '', /cursor|copilot/i);
+ });
+ test('enrolls only the current supported IDE chat after a separate v2 confirmation', async () => {
+  availableProviders = [];
+  nativeIde = ['cursor'];
+  ideCapability = true;
+  mutation = value => value && typeof value === 'object' && 'providers' in value
+   ? { ...value, providers: ['cursor', 'copilot'] } : value;
+  await controller.start();
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities/v2', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['cursor']);
+  const identity = { workspaceId: W, sourceSessionId: randomUUID(), sourceFileReference: 'cursor-file:' + 'b'.repeat(64), createdAt: START };
+  assert.equal(await workflow.enrollNative(identity, async () => false, 'cursor'), undefined);
+  assert.ok(!requests.includes('native_sources'));
+  assert.equal(await workflow.enrollNative(identity, async notice => {
+   assert.match(notice, /verified native Cursor assessment session/);
+   assert.match(notice, /recruiter review/);
+   return true;
+  }, 'cursor'), START);
+  assert.equal(requests.filter(path => path === 'native_sources').length, 1);
+  assert.deepEqual(disclosures.at(-1)?.request.categories, ['ai_interactions']);
+  assert.deepEqual(disclosures.at(-1)?.request.approved_source_sessions, [{ source: 'cursor', source_session_id: identity.sourceSessionId }]);
+  assert.deepEqual([...processing.values()].at(-1)?.request.approved_source_sessions, disclosures.at(-1)?.request.approved_source_sessions);
+  assert.equal(await workflow.supportsNative('copilot'), false);
+ });
+ test('preserves native Codex on a server without the IDE capability', async () => {
+  availableProviders = [];
+  nativeIde = ['copilot'];
+  nativeSupported = true;
+  await controller.start();
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities/v2', 'session_capabilities', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['codex']);
  });
  test('realistic independent serialization times still activate recording and encrypted protocol-2 capture', async () => {
   mutation = value => {
