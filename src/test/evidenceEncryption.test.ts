@@ -1,14 +1,14 @@
 import { eventDiagnostic, type SafeEventDiagnostic } from '../jsonlWriter';
 import * as assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Worker } from 'node:worker_threads';
 import { AsyncLocalEventQueue } from '../asyncLocalEventQueue';
 import { EvidenceCipher, EvidenceEncryptionError, type EncryptedEvidence, type EncryptionKeys } from '../evidenceEncryption';
-import { EVIDENCE_KEY_SECRET, supplyEvidenceKeys, type EvidenceSecretStorage } from '../evidenceKeyStorage';
+import { EVIDENCE_KEY_SECRET, legacyEvidenceKeyFile, supplyEvidenceKeys, type EvidenceSecretStorage } from '../evidenceKeyStorage';
 import { createCodexEvent, type TrackerEvent } from '../eventSchema';
 import { EventPersistence } from '../eventPersistence';
 import { JsonlWriter } from '../jsonlWriter';
@@ -150,6 +150,66 @@ suite('Encrypted SQLite queue and SecretStorage', () => {
 		secrets.values.set(EVIDENCE_KEY_SECRET, JSON.stringify(ring)); await assert.rejects(open(), safeFailure('key_missing'));
 		assert.deepEqual(stored(), before); assert.equal(secrets.stores, 1);
 		secrets.values.set(EVIDENCE_KEY_SECRET, saved); assert.equal(await (await open()).getPendingCount(), 1);
+	});
+
+	test('migrates matching legacy key copies only after the worker reopens existing encrypted evidence', async () => {
+		const original = await open(); const event = input();
+		await original.enqueue(event); await original.close();
+		const saved = (await secrets.get(EVIDENCE_KEY_SECRET))!;
+		const owned = join(root, 'evidence-keyring.json');
+		const shared = join(root, 'shared-keyring.json');
+		await writeFile(owned, saved, { mode: 0o600 });
+		await writeFile(shared, saved, { mode: 0o600 });
+		let oldState: string | undefined = saved;
+		secrets.values.clear();
+		const migrated = await AsyncLocalEventQueue.open(storage(), [], { legacyKeySources: [
+			{ read: async () => oldState, removeIfUnchanged: async value => {
+				assert.equal(await secrets.get(EVIDENCE_KEY_SECRET), value);
+				oldState = undefined;
+			} },
+			legacyEvidenceKeyFile(owned, true),
+			legacyEvidenceKeyFile(shared, false)
+		] }, secrets);
+		try {
+			assert.deepEqual(await migrated.getPending(10), [event]);
+			assert.equal(await secrets.get(EVIDENCE_KEY_SECRET), saved);
+			assert.equal(oldState, undefined);
+			await assert.rejects(readFile(owned), { code: 'ENOENT' });
+			assert.equal(await readFile(shared, 'utf8'), saved);
+		} finally { await migrated.close(); }
+		assert.deepEqual(await (await open()).getPending(10), [event]);
+	});
+
+	test('a legacy key with matching identifiers and incorrect material is never promoted or deleted', async () => {
+		const queue = await open(); await queue.enqueue(input()); await queue.close();
+		const before = stored(); const saved = (await secrets.get(EVIDENCE_KEY_SECRET))!;
+		const ring = JSON.parse(saved); ring.keys[0].key = randomBytes(32).toString('base64');
+		secrets.values.clear(); const writes = secrets.stores;
+		await assert.rejects(AsyncLocalEventQueue.open(storage(), [], { legacyKeySources: [{
+			read: async () => JSON.stringify(ring),
+			removeIfUnchanged: async () => { assert.fail('Legacy key was removed before verification'); }
+		}] }, secrets), safeFailure('authentication_failed'));
+		assert.equal(secrets.stores, writes);
+		assert.deepEqual(stored(), before);
+	});
+
+	test('failed secure readback preserves matching legacy keys and allows a later migration retry', async () => {
+		const original = await open(); const event = input();
+		await original.enqueue(event); await original.close();
+		let legacy: string | undefined = (await secrets.get(EVIDENCE_KEY_SECRET))!;
+		secrets.values.clear(); const before = stored();
+		const options = { legacyKeySources: [{
+			read: async () => legacy,
+			removeIfUnchanged: async () => { legacy = undefined; }
+		}] };
+		await assert.rejects(AsyncLocalEventQueue.open(storage(), [], options, {
+			get: async () => undefined, store: async () => {}
+		}), safeFailure('key_storage_unavailable'));
+		assert.ok(legacy);
+		assert.deepEqual(stored(), before);
+		const migrated = await AsyncLocalEventQueue.open(storage(), [], options, secrets);
+		try { assert.deepEqual(await migrated.getPending(10), [event]); assert.equal(legacy, undefined); }
+		finally { await migrated.close(); }
 	});
 
 	test('unavailable SecretStorage and failed write/readback never enable plaintext collection', async () => {

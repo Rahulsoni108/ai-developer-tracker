@@ -25,7 +25,7 @@ import { ClaudeCapture } from './claudeCapture';
 import { ClaudeCaptureUi, START_CLAUDE_CAPTURE_COMMAND, REVOKE_CLAUDE_CAPTURE_COMMAND } from './claudeCaptureUi';
 import { CursorCapture } from './cursorCapture';
 import { CopilotCapture } from './copilotCapture';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { RECORDED_EVENT_SUMMARY_COMMAND, RECORDED_EVENT_SUMMARY_TITLE, showRecordedEventSummary } from './recordedEventSummary';
@@ -46,7 +46,7 @@ import { createHash } from 'node:crypto';
 import { CodexJsonlReader } from './codexJsonlReader';
 import { CodexEventParser } from './codexEventParser';
 import { ActivityCorrelator } from './activityCorrelator';
-import { type EvidenceSecretStorage } from './evidenceKeyStorage';
+import { EVIDENCE_KEY_SECRET, legacyEvidenceKeyFile } from './evidenceKeyStorage';
 import { DEFAULT_QUEUE_STORAGE_BYTES, LocalEventQueue, safeQueueError, type QueueFailureCode, type QueueHealth } from './localEventQueue';
 import { AsyncLocalEventQueue } from './asyncLocalEventQueue';
 import { EventPersistence, EventPersistenceError, type PersistenceDiagnostic } from './eventPersistence';
@@ -98,49 +98,36 @@ export async function activate(context: vscode.ExtensionContext) {
 	const validLimit = Number.isSafeInteger(configuredMiB) && configuredMiB >= 1 && configuredMiB <= 10240;
 	if (!validLimit) { output.appendLine('Invalid queue storage limit. Using the default 100 MB limit.'); }
 
-	const evidenceSecrets: EvidenceSecretStorage = {
-		async get(key: string): Promise<string | undefined> {
-			let val: string | undefined;
-			try { val = await context.secrets.get(key); } catch {}
-			if (val) { return val; }
-			try { val = context.globalState.get<string>(key); } catch {}
-			if (val) { return val; }
-			const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-			try { if (existsSync(keyFile)) { return readFileSync(keyFile, 'utf8'); } } catch {}
-			const legacyKeyFile = join(undefinedPublisherDir, 'evidence-keyring.json');
-			try { if (existsSync(legacyKeyFile)) { return readFileSync(legacyKeyFile, 'utf8'); } } catch {}
-			const serverKeyFile = join(homedir(), '.vscode-server', 'data', 'evidence-keyring.json');
-			try { if (existsSync(serverKeyFile)) { return readFileSync(serverKeyFile, 'utf8'); } } catch {}
-			return undefined;
-		},
-		async store(key: string, value: string): Promise<void> {
-			try { await context.secrets.store(key, value); } catch {}
-			try { await context.globalState.update(key, value); } catch {}
-			try {
-				mkdirSync(queueStorageUri.fsPath, { recursive: true, mode: 0o700 });
-				writeFileSync(join(queueStorageUri.fsPath, 'evidence-keyring.json'), value, { mode: 0o600, encoding: 'utf8' });
-			} catch {}
-			const serverDir = join(homedir(), '.vscode-server', 'data');
-			try {
-				if (existsSync(serverDir)) {
-					writeFileSync(join(serverDir, 'evidence-keyring.json'), value, { mode: 0o600, encoding: 'utf8' });
+	const legacyKeySources = [
+		{
+			read: async () => context.globalState.get<unknown>(EVIDENCE_KEY_SECRET),
+			removeIfUnchanged: async (value: string) => {
+				if (context.globalState.get<unknown>(EVIDENCE_KEY_SECRET) === value) {
+					await context.globalState.update(EVIDENCE_KEY_SECRET, undefined);
 				}
-			} catch {}
-		}
+			}
+		},
+		legacyEvidenceKeyFile(join(queueStorageUri.fsPath, 'evidence-keyring.json'), true),
+		// These older locations can be shared by other profiles or extension IDs.
+		legacyEvidenceKeyFile(join(undefinedPublisherDir, 'evidence-keyring.json'), false),
+		legacyEvidenceKeyFile(join(homedir(), '.vscode-server', 'data', 'evidence-keyring.json'), false)
+	];
+	const queueOptions = {
+		maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
+		diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath },
+		legacyKeySources,
+		onLegacyKeyCleanupFailure: () => output.appendLine('Some legacy evidence key copies could not be safely removed. The current queue uses SecretStorage.')
 	};
 
 	let queue: AsyncLocalEventQueue | undefined;
 	let startupFailure: QueueFailureCode | undefined;
 	try {
-		queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], {
-			maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
-			diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath }
-		}, evidenceSecrets);
+		queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], queueOptions, context.secrets);
 	} catch (error) {
 		startupFailure = safeQueueError(error).code;
 	}
 
-	if (!queue && (startupFailure === 'key_missing' || startupFailure === 'key_invalid' || startupFailure === 'authentication_failed' || startupFailure === 'corrupt')) {
+	if (!queue && startupFailure === 'corrupt') {
 		output.appendLine(`Local event queue startup failed (${startupFailure}). Quarantining unopenable storage and reinitializing fresh queue...`);
 		const dbPath = join(queueStorageUri.fsPath, 'event-queue.v1.sqlite');
 		const backupSuffix = `.corrupt.${Date.now()}`;
@@ -153,16 +140,9 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 				}
 			}
-			const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-			if (existsSync(keyFile)) {
-				try { renameSync(keyFile, keyFile + backupSuffix); } catch {}
-			}
-			queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], {
-				maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
-				diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath }
-			}, evidenceSecrets);
+			queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], queueOptions, context.secrets);
 			startupFailure = undefined;
-			output.appendLine('Local event queue re-initialized successfully with fresh encryption keys.');
+			output.appendLine('Local event queue re-initialized with verified secure storage.');
 			void vscode.window.showInformationMessage('AI Developer Tracker local event queue was re-initialized after recovering from unreadable evidence storage.');
 		} catch (retryError) {
 			startupFailure = safeQueueError(retryError).code;
@@ -649,10 +629,6 @@ export async function activate(context: vscode.ExtensionContext) {
 									try { renameSync(dbPath + ext, dbPath + ext + backupSuffix); } catch {}
 								}
 							}
-						}
-						const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-						if (existsSync(keyFile)) {
-							try { renameSync(keyFile, keyFile + backupSuffix); } catch {}
 						}
 						const reload = await vscode.window.showInformationMessage('Local storage was safely archived. Reload window to initialize fresh storage.', 'Reload Window');
 						if (reload === 'Reload Window') {
