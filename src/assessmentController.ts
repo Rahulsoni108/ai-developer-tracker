@@ -148,8 +148,8 @@ export class AssessmentController {
 				return;
 			}
 			this.set('recovery'); await this.authenticate();
-			if (this.workflow) { await this.call(signal => this.workflow!.recover(this.auth!, this.metadata!.localRecordingSessionIds, signal)); }
 			await this.refresh();
+			if (this.workflow) { await this.call(signal => this.workflow!.recover(this.auth!, this.metadata!.localRecordingSessionIds, signal)); }
 			// A process restart cannot leave an old capture window implicitly open. No recording/upload is resumed.
 			if (this.evidenceConsents && this.metadata.serverStatus.state !== 'submitted') {
 				for (const id of this.metadata.localRecordingSessionIds) { await this.closeStoppedConsent(id); }

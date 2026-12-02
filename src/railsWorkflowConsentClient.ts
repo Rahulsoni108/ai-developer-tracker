@@ -172,7 +172,7 @@ export class RailsWorkflowConsentClient {
 			|| !confirmations.some(s => canonicalSha256(comparable(s)) === canonicalSha256(comparable(disclosure)))) {
 			this.invalid('confirmation_identity', { operation, reason: 'confirmation_identity_mismatch' });
 		}
-		return { workflowId, state: value.state as WorkflowReceipts['state'], status, upload: { ...upload, captureClosed: upload.receipt.state === 'stopped' }, disclosure, processing, confirmations };
+		return { workflowId, state: value.state as WorkflowReceipts['state'], status, upload: { ...upload, captureClosed: upload.receipt.evidence_window.stopped_at !== undefined }, disclosure, processing, confirmations };
 	}
 	private async send(auth: AssessmentAuthentication, path: string, method: 'GET' | 'POST' | 'DELETE', body: unknown, signal: AbortSignal, optionalCapability = false, operation = 'unknown'): Promise<unknown> {
 		try {

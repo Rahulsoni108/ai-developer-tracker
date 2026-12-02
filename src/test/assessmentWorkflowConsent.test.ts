@@ -42,6 +42,7 @@ function policy(): WorkflowPolicy {
 suite('Explicit workflow consent integration', () => {
  let root: string; let queue: AsyncLocalEventQueue; let recording: RecordingController; let workflow: AssessmentWorkflowConsent;
  let controller: AssessmentController; let writer: EventPersistence; let auth: AssessmentAuthentication;
+ let store: AssessmentConnectionStore; let api: AssessmentApiClient;
  let secrets: Map<string,string>; let memory: Map<string,unknown>; let status: AssessmentServerStatus;
  let accepted: boolean; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
  let initial: WorkflowStartBundle | undefined; let uploadId: string; let revoked: boolean; let windowsClosed: boolean;
@@ -123,7 +124,7 @@ suite('Explicit workflow consent integration', () => {
   availableProviders = ['claude', 'codex']; consentNotice = undefined; nativeIde = []; ideCapability = false;
   refreshFailures = []; refreshHttpStatus = undefined; diagnosticThrows = false;
   refreshClock = undefined; onRefreshRequest = undefined;
-  auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: END }, credential: 'adt_ext_' + 'a'.repeat(43) };
+  auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: '2030-01-01T12:00:00.000Z' }, credential: 'adt_ext_' + 'a'.repeat(43) };
   status = { codingSessionId: '42', state: 'paired', serverTime: START, localRecordingSessionIds: [] };
   recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, current => workflow.confirmRecording(current));
   writer = new EventPersistence(queue, { write: async () => {}, flush: async () => {} });
@@ -136,9 +137,9 @@ suite('Explicit workflow consent integration', () => {
     currentRecording: state.request.local_recording_session_id, current: () => controller.isAssociatedSession(state.request.local_recording_session_id) && !controller.view.archiving }, state),
    undefined, async () => [...availableProviders], diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
    () => refreshClock ? refreshClock() : process.hrtime.bigint(), () => nativeIde);
-  const api: AssessmentApiClient = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
+  api = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
    startOrResume: async () => { throw new Error('Legacy start must not be called'); }, submit: async () => { throw new Error('Not a finalization test'); } };
-  const store = new AssessmentConnectionStore({ get: <T>(key: string, fallback?: T) => (memory.get(key) ?? fallback) as T,
+  store = new AssessmentConnectionStore({ get: <T>(key: string, fallback?: T) => (memory.get(key) ?? fallback) as T,
    update: async (key,value) => { memory.set(key, structuredClone(value)); } }, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } });
   controller = new AssessmentController(api, store, recording, { flushStopped: async id => { await writer.flush(); await writer.completeSession(id); },
    getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {} }, async () => { oldUploadDialogs++; return true; }, () => {}, 2000, undefined, undefined, () => {}, workflow);
@@ -481,6 +482,80 @@ suite('Explicit workflow consent integration', () => {
    new RailsWorkflowConsentClient(transport), () => [W], async () => { throw new Error('No automatic consent'); }, async () => {});
   try { await fresh.recover(auth, [id], AbortSignal.timeout(1000)); assert.equal(recording.isRecording, false); assert.equal(fresh.permits(id, 'codex'), false); }
   finally { fresh.dispose(); }
+ });
+ test('reload recovers expired workflow receipts and submits pending encrypted evidence without restarting capture', async () => {
+  await controller.start();
+  const id = recording.sessionId!;
+  const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified',
+   timestamp: new Date(START), payload: { relativePath: 'src/synthetic.ts' } });
+  await writer.write(event);
+  const binding = { codingSessionId: '42', origin, consentReceiptId: uploadId };
+  const approval = (await queue.getAssessmentUploadContext(event, { ...binding, serverTime: START }))?.assessmentEventApproval;
+  assert.equal(approval?.approvalProtocolVersion, 2);
+  assert.equal(await queue.getPendingCount(), 1);
+
+  await controller.dispose(); workflow.dispose(); recording.dispose(); await writer.close();
+  queue = await openTestWorkerQueue({ scheme: 'file', fsPath: root }, []);
+  writer = new EventPersistence(queue, { write: async () => {}, flush: async () => {} });
+  recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} },
+   async () => { assert.fail('Reload must not request recording consent'); });
+  workflow = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
+   new RailsWorkflowConsentClient(transport), () => [W], async () => { assert.fail('Reload must not start a workflow'); }, async () => {});
+
+  const late = '2030-01-01T11:00:01.000Z';
+  status = { ...status, state: 'expired', serverTime: late };
+  mutation = value => {
+   const recovered = structuredClone(value) as ReturnType<typeof response>;
+   recovered.state = 'blocked'; recovered.server_time = late;
+   recovered.status = { ...recovered.status, state: 'expired', server_time: late };
+   recovered.upload.receipt = { ...recovered.upload.receipt, state: 'expired', server_time: late,
+    evidence_window: { starts_at: START, ends_at: END, stopped_at: END } };
+   for (const item of [recovered.disclosure, ...recovered.confirmations]) {
+    Object.assign(item.receipt, { state: 'expired', upload_scope_state: 'expired', server_time: late });
+   }
+   return recovered;
+  };
+
+  api.submit = async (_auth, request) => {
+   assert.equal(request.retainedEventCount, 1);
+   assert.deepEqual(request.finalization?.recordings, [{ local_recording_session_id: id, event_count: 1, event_ids_sha256: canonicalSha256([event.eventId]) }]);
+   status = { ...status, state: 'submitted', submission: { request_id: request.requestId,
+    submitted_at: late, event_count: 1, recording_count: 1, contract_version: 1 } };
+   return status;
+  };
+  controller = new AssessmentController(api, store, recording, {
+   flushStopped: async localId => { await writer.flush(); await writer.completeSession(localId); },
+   getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {},
+   freezeFinalization: (scope, existingOnly) => queue.freezeFinalization(scope, existingOnly)
+  }, async () => true, () => {}, 2000, undefined, {
+   disable: async () => {}, enable: async () => {},
+   drain: async ids => {
+    assert.deepEqual(ids, [id]);
+    const target = { ...binding, serverTime: late };
+    const [disclosure] = await queue.getAssessmentDisclosureConsents([event], target);
+    assert.equal(disclosure?.receipt?.state, 'expired');
+    // Delivery rechecks the referenced disclosure receipt before using the immutable proof.
+    await queue.confirmDisclosureConsent({ state: disclosure, requestedAt: process.hrtime.bigint() });
+    const context = await queue.getAssessmentUploadContext(event, target);
+    assert.deepEqual(context?.assessmentEventApproval, approval);
+    await queue.markAcknowledged([event.eventId]);
+    return true;
+   }
+  }, () => {}, workflow);
+  onRefreshRequest = () => assert.equal(controller.view.state, 'submission_pending');
+  await controller.initialize();
+  assert.equal(controller.view.state, 'submission_pending');
+  assert.equal(controller.view.reason, 'session_ended');
+  assert.equal(controller.view.deadline, END);
+  assert.equal(recording.isRecording, false);
+  assert.equal(workflow.permits(id, 'codex'), false);
+  assert.equal(controller.view.uploadConsent, false);
+  assert.equal((await queue.getEvidenceConsent(id))?.captureClosed, true);
+  assert.equal(await queue.getPendingCount(), 1);
+
+  await controller.stopAndSubmit();
+  assert.equal(controller.view.state, 'submitted', JSON.stringify(controller.view));
+  assert.equal(await queue.getPendingCount(), 0);
  });
  test('bundle cannot be broadened to AI categories or another processor before authorization', () => {
   const bundle = createWorkflowBundle(randomUUID(), policy(), [W]); assert.ok(validWorkflowStartBundle(bundle));
