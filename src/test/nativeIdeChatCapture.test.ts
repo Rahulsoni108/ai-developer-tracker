@@ -363,6 +363,17 @@ suite('Native IDE chat capture', () => {
 			assert.deepEqual(events.flatMap(event => event.eventType === 'ai.response.completed' && 'text' in event.payload
 				? [[event.payload.messageId, event.payload.text]] : []).slice(1), [[quick, 'quick final answer']]);
 
+			const previousLength = headers.size;
+			headers.delete(headers.keys().next().value!);
+			bubble(selected, 1, start + 56, { text: 'prompt after a same-size rotation' });
+			now = start + 57;
+			storeState('generating');
+			assert.equal(headers.size, previousLength);
+			await capture.poll();
+			await capture.poll();
+			assert.equal(events.filter(event => event.eventType === 'ai.prompt.submitted'
+				&& 'text' in event.payload && event.payload.text === 'prompt after a same-size rotation').length, 1);
+
 			allowed = false;
 			const readsBeforeWithdrawal = reads;
 			await capture.poll();

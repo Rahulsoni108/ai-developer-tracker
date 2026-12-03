@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 
 export interface CursorReaderOptions {
 	/** Absolute path to workspace state.vscdb */
@@ -56,8 +57,29 @@ interface RawGeneration {
 }
 
 interface RawPrompt {
-	text?: string;
+	text: string;
 	commandType?: number;
+}
+
+function isPrompt(value: unknown): value is RawPrompt {
+	if (!value || typeof value !== 'object' || !('text' in value) || typeof value.text !== 'string') { return false; }
+	return !('commandType' in value) || (typeof value.commandType === 'number' && Number.isFinite(value.commandType));
+}
+
+// Find the longest old suffix that matches the new prefix in linear time.
+function retainedPromptCount(previous: readonly string[], current: readonly string[]): number {
+	const prefixLengths = new Array<number>(current.length).fill(0);
+	for (let index = 1; index < current.length; index++) {
+		let length = prefixLengths[index - 1];
+		while (length && current[length] !== current[index]) { length = prefixLengths[length - 1]; }
+		prefixLengths[index] = length + Number(current[length] === current[index]);
+	}
+	let retained = 0;
+	for (const fingerprint of previous) {
+		while (retained && current[retained] !== fingerprint) { retained = prefixLengths[retained - 1]; }
+		if (current[retained] === fingerprint) { retained++; }
+	}
+	return retained;
 }
 
 /**
@@ -71,8 +93,8 @@ export class CursorSqliteReader {
 	};
 
 	private readonly seenGenerationUUIDs = new Set<string>();
-	private lastPromptCount = 0;
-	private initialized = false;
+	private promptBaseline?: string[] | 'rebaseline';
+	private promptDatabase?: string;
 	private pollTimer?: ReturnType<typeof setInterval>;
 	private disposed = false;
 	private polling = false;
@@ -101,12 +123,14 @@ export class CursorSqliteReader {
 		this.options.onDiagnostic?.('poll_started');
 
 		// Ensure file exists before attempting to open
+		let databaseId: string;
 		try {
 			const s = await stat(this.options.stateDbPath);
 			if (!s.isFile()) {
 				this.options.onDiagnostic?.('db_not_found');
 				return failed;
 			}
+			databaseId = s.dev + ':' + s.ino;
 		} catch (err) {
 			this.options.onDiagnostic?.('db_not_found', err);
 			return failed;
@@ -120,7 +144,6 @@ export class CursorSqliteReader {
 			const rawPromptsJson = this.queryItemTableValue(db, 'aiService.prompts');
 			const rawGenerationsJson = this.queryItemTableValue(db, 'aiService.generations');
 
-			const newPrompts: CursorPromptRecord[] = [];
 			const newGenerations: CursorGenerationRecord[] = [];
 			let latestTimestamp = this.options.startTimestampMs;
 
@@ -159,48 +182,16 @@ export class CursorSqliteReader {
 				}
 			}
 
-			// 2. Process aiService.prompts
-			if (rawPromptsJson) {
-				try {
-					const parsedPrompts = JSON.parse(rawPromptsJson) as RawPrompt[];
-					if (Array.isArray(parsedPrompts)) {
-						if (!this.initialized) {
-							// On first run, mark existing prompts as baseline so historical prompts are not re-emitted
-							this.lastPromptCount = parsedPrompts.length;
-							this.initialized = true;
-						} else if (parsedPrompts.length > this.lastPromptCount) {
-							// Extract new prompts added since last read
-							for (let i = this.lastPromptCount; i < parsedPrompts.length; i++) {
-								const p = parsedPrompts[i];
-								if (p && typeof p.text === 'string') {
-									const now = this.options.now();
-									newPrompts.push({
-										index: i,
-										text: p.text,
-										commandType: p.commandType,
-										timestampMs: now,
-										source: 'cursor_prompt'
-									});
-									if (now > latestTimestamp) {
-										latestTimestamp = now;
-									}
-								}
-							}
-							this.lastPromptCount = parsedPrompts.length;
-						}
-					}
-				} catch (parseErr) {
-					this.options.onDiagnostic?.('json_parse_error', parseErr);
-				}
-			} else if (!this.initialized) {
-				this.initialized = true;
-			}
+			if (this.promptDatabase && this.promptDatabase !== databaseId) { this.promptBaseline = 'rebaseline'; }
+			this.promptDatabase = databaseId;
+			const newPrompts = this.readPrompts(rawPromptsJson);
+			if (newPrompts?.length) { latestTimestamp = Math.max(latestTimestamp, newPrompts[0].timestampMs); }
 
-			this.options.onDiagnostic?.('poll_completed');
+			if (newPrompts) { this.options.onDiagnostic?.('poll_completed'); }
 
 			return {
-				ok: true,
-				prompts: newPrompts,
+				ok: newPrompts !== undefined,
+				prompts: newPrompts ?? [],
 				generations: newGenerations,
 				latestTimestampMs: latestTimestamp
 			};
@@ -221,6 +212,38 @@ export class CursorSqliteReader {
 				}
 			}
 		}
+	}
+
+	private readPrompts(raw: string | undefined): CursorPromptRecord[] | undefined {
+		const previous = this.promptBaseline;
+		if (raw === undefined) {
+			if (!previous) { this.promptBaseline = []; }
+			else if (previous !== 'rebaseline' && previous.length) { this.promptBaseline = 'rebaseline'; }
+			return [];
+		}
+
+		let prompts: RawPrompt[];
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (!Array.isArray(parsed) || !parsed.every(isPrompt)) { throw new Error('Invalid Cursor prompt snapshot'); }
+			prompts = parsed;
+		} catch (error) {
+			this.promptBaseline = 'rebaseline';
+			this.options.onDiagnostic?.('json_parse_error', error);
+			return undefined;
+		}
+
+		const current = prompts.map(({ text, commandType }) => createHash('sha256').update(JSON.stringify([text, commandType])).digest('hex'));
+		this.promptBaseline = current;
+		if (!previous || previous === 'rebaseline' || current.every((fingerprint, index) => fingerprint === previous[index])) { return []; }
+		const retained = retainedPromptCount(previous, current);
+		if (previous.length && !retained) { return []; }
+
+		// A dropped entry appearing past the overlap could be restored history.
+		const dropped = new Set(previous.slice(0, previous.length - retained));
+		const timestampMs = this.options.now();
+		return prompts.slice(retained).flatMap(({ text, commandType }, offset) =>
+			dropped.has(current[retained + offset]) ? [] : [{ index: retained + offset, text, commandType, timestampMs, source: 'cursor_prompt' }]);
 	}
 
 	private queryItemTableValue(db: DatabaseSync, key: string): string | undefined {

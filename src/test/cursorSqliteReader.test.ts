@@ -162,6 +162,69 @@ suite('Cursor SQLite Reader', () => {
 		reader.dispose();
 	});
 
+	test('captures new prompts from fixed-size and shrinking windows without replaying the overlap', async () => {
+		const old = [{ text: 'already seen' }, { text: 'repeat' }, { text: 'repeat' }, { text: 'last baseline prompt' }];
+		createMockCursorDb(old);
+		const reader = new CursorSqliteReader({ stateDbPath: testDbPath });
+		try {
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			const newPrompt = { text: 'new after rotation', commandType: 4 };
+			updateMockCursorDb([...old.slice(1), newPrompt]);
+			assert.deepEqual((await reader.readOnce()).prompts.map(({ text, index }) => [text, index]), [[newPrompt.text, 3]]);
+			updateMockCursorDb([newPrompt, { text: 'new after shrink' }]);
+			assert.deepEqual((await reader.readOnce()).prompts.map(({ text }) => text), ['new after shrink']);
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+		} finally { reader.dispose(); }
+	});
+
+	test('rebaselines a replaced history and a restarted reader without importing either history', async () => {
+		createMockCursorDb([{ text: 'original' }]);
+		const reader = new CursorSqliteReader({ stateDbPath: testDbPath });
+		try {
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			const restored = [{ text: 'restored one' }, { text: 'restored two' }];
+			updateMockCursorDb(restored);
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			const restarted = new CursorSqliteReader({ stateDbPath: testDbPath });
+			try {
+				assert.deepEqual((await restarted.readOnce()).prompts, []);
+				updateMockCursorDb([...restored, { text: 'genuine append after restart' }]);
+				assert.deepEqual((await restarted.readOnce()).prompts.map(prompt => prompt.text), ['genuine append after restart']);
+			} finally { restarted.dispose(); }
+		} finally { reader.dispose(); }
+	});
+
+	test('skips restored entries that reappear beyond the overlap but keeps a genuine later repeat', async () => {
+		const a = { text: 'first' }, b = { text: 'second' }, c = { text: 'third' };
+		createMockCursorDb([a, b, c]);
+		const reader = new CursorSqliteReader({ stateDbPath: testDbPath });
+		try {
+			await reader.readOnce();
+			updateMockCursorDb([c, b, a]);
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			updateMockCursorDb([c, b, a, a]);
+			assert.deepEqual((await reader.readOnce()).prompts.map(({ text }) => text), ['first']);
+		} finally { reader.dispose(); }
+	});
+
+	test('a missing prompt row after an established history does not turn its restored contents into new prompts', async () => {
+		const restored = [{ text: 'before deletion' }, { text: 'restored too' }];
+		createMockCursorDb(restored.slice(0, 1));
+		const reader = new CursorSqliteReader({ stateDbPath: testDbPath });
+		try {
+			await reader.readOnce();
+			const db = new DatabaseSync(testDbPath);
+			try { db.prepare('DELETE FROM ItemTable WHERE key = ?').run('aiService.prompts'); }
+			finally { db.close(); }
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			updateMockCursorDb(restored);
+			assert.deepEqual((await reader.readOnce()).prompts, []);
+			updateMockCursorDb([...restored, { text: 'next prompt' }]);
+			assert.deepEqual((await reader.readOnce()).prompts.map(prompt => prompt.text), ['next prompt']);
+		} finally { reader.dispose(); }
+	});
+
 	test('handles corrupted JSON in ItemTable with diagnostic without throwing', async () => {
 		const db = new DatabaseSync(testDbPath);
 		db.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
@@ -180,6 +243,11 @@ suite('Cursor SQLite Reader', () => {
 		assert.equal(batch.prompts.length, 0);
 		assert.equal(batch.generations.length, 0);
 		assert.ok(diagnostics.includes('json_parse_error'));
+		assert.equal(batch.ok, false);
+		updateMockCursorDb([{ text: 'recovered snapshot' }], []);
+		const recovered = await reader.readOnce();
+		assert.equal(recovered.ok, true);
+		assert.deepEqual(recovered.prompts, []);
 
 		reader.dispose();
 	});
