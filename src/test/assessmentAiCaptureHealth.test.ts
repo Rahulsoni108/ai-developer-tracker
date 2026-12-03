@@ -52,6 +52,30 @@ suite('Assessment AI capture observations', () => {
 		assert.equal(health.view.state, 'interrupted'); assert.equal(health.view.connectedSessions, 0); assert.equal(health.view.prompts, 1);
 		health.readerReady('codex', [randomUUID()]); assert.equal(health.view.state, 'ready'); assert.equal(recording.isRecording, true);
 	});
+	for (const provider of ['codex', 'cursor'] as const) {
+		test(`keeps ${provider} ready when Copilot is interrupted and switches to interrupted when both stop`, async () => {
+			await recording.start();
+			health.readerReady(provider, [source]);
+			health.readerReady('copilot', [source]);
+			health.interrupted('copilot');
+
+			assert.equal(health.view.state, 'ready');
+			assert.equal(health.view.connectedSessions, 1);
+			assert.deepEqual(health.view.readers, [{ provider, state: 'ready' }, { provider: 'copilot', state: 'interrupted' }]);
+			assert.match(describeAiCaptureHealth(health.view), /^AI capture ready\./);
+			assert.match(describeAiCaptureHealth(health.view), /copilot: interrupted/);
+
+			health.reconcile(provider, []);
+			assert.equal(health.view.state, 'interrupted');
+			assert.equal(health.view.connectedSessions, 0);
+			assert.ok(health.view.readers.every(reader => reader.state === 'interrupted'));
+
+			health.reconcile('copilot', [source]);
+			assert.equal(health.view.state, 'ready');
+			assert.equal(health.view.connectedSessions, 1);
+			assert.deepEqual(health.view.readers, [{ provider, state: 'interrupted' }, { provider: 'copilot', state: 'ready' }]);
+		});
+	}
 	test('metadata invalidation is reflected without reading transcripts or inventing reconnection', async () => {
 		await recording.start(); health.readerReady('codex', [source]); health.reconcile('codex', []);
 		assert.equal(health.view.state, 'interrupted'); assert.equal(health.view.connectedSessions, 0);

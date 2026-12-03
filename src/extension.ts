@@ -269,7 +269,9 @@ export async function activate(context: vscode.ExtensionContext) {
 	aiCaptureStatus.name = 'Assessment AI capture'; aiCaptureStatus.command = AI_CAPTURE_STATUS_COMMAND;
 	const captureHealth = new AssessmentAiCaptureHealth(recording, id => activeAssessment ? (activeAssessment.view.state === 'unpaired' || activeAssessment.isAssociatedSession(id)) : true,
 		view => {
-			aiCaptureStatus.text = `AI capture: ${view.state.replace(/_/g, ' ')} | ${view.prompts} prompts / ${view.responses} responses`;
+			const state = view.state === 'ready' && view.readers.some(reader => reader.state === 'interrupted')
+				? 'ready (some readers interrupted)' : view.state.replace(/_/g, ' ');
+			aiCaptureStatus.text = `AI capture: ${state} | ${view.prompts} prompts / ${view.responses} responses`;
 			aiCaptureStatus.tooltip = describeAiCaptureHealth(view);
 			if (view.state === 'stopped' || activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) { aiCaptureStatus.show(); } else { aiCaptureStatus.hide(); }
 		}, () => { void vscode.window.showWarningMessage('No AI prompt or response events have been captured in this assessment recording. Use Show Assessment AI Capture Status or Connect Current AI Chat to check availability. Successful provider replies and assessment submission do not prove AI capture.'); });
@@ -401,10 +403,15 @@ export async function activate(context: vscode.ExtensionContext) {
 		}));
 	const captureHealthPoll = setInterval(() => {
 		const id = recording.sessionId; if (!id || !activeAssessment?.isAssociatedSession(id)) { return; }
-		const before = captureHealth.view.state;
+		const previouslyInterrupted = new Set(captureHealth.view.readers.filter(reader => reader.state === 'interrupted').map(reader => reader.provider));
 		captureHealth.reconcile('codex', activeWorkflow?.permits(id, 'codex') ? [...activeManagedCodex?.getApprovals(id) ?? [], ...activeNativeCodex?.getApprovals(id) ?? []].map(s => s.sourceSessionId) : []);
 		captureHealth.reconcile('claude', activeWorkflow?.permits(id, 'claude') ? (activeClaudeParser?.getApprovals(id) ?? []).filter(s => activeClaudeParser?.canCapture(s.sourceSessionId)).map(s => s.sourceSessionId) : []);
-		if (before !== 'interrupted' && captureHealth.view.state === 'interrupted') { void vscode.window.showWarningMessage('AI capture interrupted: the approved reader or current source scope is no longer available. Check Show Assessment AI Capture Status before continuing.'); }
+		const newlyInterrupted = captureHealth.view.readers
+			.filter(reader => reader.state === 'interrupted' && !previouslyInterrupted.has(reader.provider))
+			.map(reader => DISCLOSURE_SOURCE_LABELS[reader.provider]);
+		if (newlyInterrupted.length) {
+			void vscode.window.showWarningMessage(`AI capture interrupted for ${newlyInterrupted.join(', ')}. Open Show Assessment AI Capture Status to see which readers are ready.`);
+		}
 	}, 2000);
 	captureHealthPoll.unref?.();
 	context.subscriptions.push({ dispose: () => clearInterval(captureHealthPoll) }, vscode.workspace.onDidChangeWorkspaceFolders(() => {

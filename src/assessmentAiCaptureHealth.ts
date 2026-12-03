@@ -89,8 +89,8 @@ export class AssessmentAiCaptureHealth {
 	}
 	get view(): AiCaptureHealthView {
 		const readers = [...this.readers].map(([provider, state]) => ({ provider, state }));
-		const state = !this.recordingId ? 'not_connected' : !this.active ? 'stopped' : readers.some(r => r.state === 'interrupted') ? 'interrupted'
-			: readers.some(r => r.state === 'ready') ? 'ready' : readers.length ? 'initializing' : 'not_connected';
+		const state = !this.recordingId ? 'not_connected' : !this.active ? 'stopped' : readers.some(r => r.state === 'ready') ? 'ready'
+			: readers.some(r => r.state === 'interrupted') ? 'interrupted' : readers.length ? 'initializing' : 'not_connected';
 		return { state, connectedSessions: this.active ? [...this.sessions.values()].filter(provider => this.readers.get(provider) === 'ready').length : 0,
 			prompts: this.prompts, responses: this.responses, countsLimited: this.countsLimited, readers };
 	}
