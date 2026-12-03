@@ -1,7 +1,7 @@
 import { GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND } from '../assessmentDisclosureCommands';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
+import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
 
@@ -10,7 +10,7 @@ suite('Assessment VS Code commands', () => {
 		this.timeout(15000); const view = await vscode.commands.executeCommand<AssessmentView>(ASSESSMENT_STATUS_COMMAND);
 		assert.equal(view!.state, 'unpaired'); assert.equal(view!.uploadConsent, false);
 		const commands = await vscode.commands.getCommands();
-		for (const command of [AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND, ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND]) { assert.ok(commands.includes(command)); }
+		for (const command of [AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND, ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, SET_UP_ASSESSMENT_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND]) { assert.ok(commands.includes(command)); }
 	});
 	test('recording palette commands explicitly distinguish manual recording and stopping without submission', () => {
 		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker'); assert.ok(extension);
@@ -26,7 +26,7 @@ suite('Assessment VS Code commands', () => {
 	});
 	test('status distinguishes configured but unpaired Rails from missing configuration', () => {
 		const configured = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false });
-		assert.ok(configured.includes('Rails assessment API configured. Use Pair Assessment to connect.'));
+		assert.ok(configured.includes('Rails assessment API configured. Use Set Up Assessment to connect.'));
 		assert.equal(configured.includes('Configure assessment.apiOrigin'), false);
 		assert.equal(configured.includes('Rails assessment connected'), false);
 		assert.ok(formatAssessmentStatus({ state: 'unpaired', uploadConsent: false }).includes('Configure assessment.apiOrigin'));

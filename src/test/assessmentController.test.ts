@@ -5,6 +5,7 @@ import { AssessmentController, type AssessmentEvidence, type AssessmentView } fr
 import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, assessmentCredentialKey, type AssessmentMetadata } from '../assessmentStorage';
 import { AssessmentApiError, MockAssessmentApiClient, UnavailableAssessmentApiClient } from '../assessmentApiClient';
 import { RailsAssessmentApiClient } from '../railsAssessmentApiClient';
+import { createAssessmentSetupCommands } from '../assessmentCommands';
 
 suite('Assessment lifecycle foundation', () => {
 	let controller: AssessmentController; let recording: RecordingController; let mock: MockAssessmentApiClient; let store: AssessmentConnectionStore;
@@ -13,8 +14,10 @@ suite('Assessment lifecycle foundation', () => {
 	let starts: number; let submits: number; let flushes: number; let disables: number;
 	let pending: number; let total: number; let missing: number; let failFlush: boolean; let evidence: AssessmentEvidence;
 	let failSecretRead: boolean; let ignoreSecretWrite: boolean;
-	function newRecording(): void {
-		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => { recordingDialogs++; return recordingConsent; });
+	function newRecording(onReview: () => void = () => {}): void {
+		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => {
+			recordingDialogs++; onReview(); return recordingConsent;
+		});
 	}
 	function newController(): void {
 		controller = new AssessmentController(mock, store, recording, evidence, async host => { assert.equal(host, 'assessment.invalid'); uploadDialogs++; return uploadConsent; },
@@ -44,6 +47,68 @@ suite('Assessment lifecycle foundation', () => {
 		newRecording(); newController(); await controller.initialize();
 	});
 	teardown(async () => { await controller.dispose(); recording.dispose(); });
+
+	test('guided setup skips start on wrong code, preserves pairing on review cancel, and retries without another code', async () => {
+		await controller.dispose(); recording.dispose();
+		newRecording(() => {
+			if (!recordingConsent) { controller.reportStartPrerequisite('recording_consent_declined'); }
+		});
+		newController(); await controller.initialize();
+		const codes = [undefined, 'WRONG-CODE', ' DUMMY-PAIR '];
+		const warnings: string[] = []; const messages: string[] = [];
+		const setup = createAssessmentSetupCommands(controller, true, {
+			readCode: async options => { assert.equal(options.password, true); assert.match(options.title!, /Set Up Assessment/); return codes.shift(); },
+			confirmMock: async () => true,
+			info: message => messages.push(message),
+			warn: message => warnings.push(message)
+		});
+		await setup.setup();
+		assert.equal(controller.hasUnfinishedConnection, false);
+		await setup.setup();
+		assert.match(warnings.at(-1)!, /Enter DEMO-ASSESSMENT/);
+		assert.equal(starts, 0);
+		assert.equal(recordingDialogs, 0);
+
+		recordingConsent = false;
+		await setup.setup();
+		assert.equal(controller.hasUnfinishedConnection, true);
+		assert.equal(starts, 0);
+		assert.equal(controller.view.deadline, undefined);
+		assert.equal(recording.isRecording, false);
+		assert.match(messages.at(-1)!, /review permissions again/);
+
+		recordingConsent = true;
+		await setup.setup();
+		assert.equal(recordingDialogs, 2);
+		assert.equal(starts, 1);
+		assert.equal(recording.isRecording, true);
+		const deadline = controller.view.deadline!;
+		assert.ok(deadline);
+		assert.match(messages.at(-1)!, /assessment is active.*Deadline/);
+		await setup.setup();
+		assert.equal(starts, 1);
+		assert.equal(controller.view.deadline, deadline);
+	});
+
+	test('guided setup on an existing connection opens only one review and respects pending submission', async () => {
+		await paired();
+		const messages: string[] = [];
+		const setup = createAssessmentSetupCommands(controller, false, {
+			readCode: async () => assert.fail('An existing connection must skip the code prompt'),
+			confirmMock: async () => assert.fail('An existing connection must skip mock confirmation'),
+			info: message => messages.push(message),
+			warn: message => assert.fail(message)
+		});
+		await Promise.all([setup.setup(), setup.setup()]);
+		assert.equal(recordingDialogs, 1);
+		assert.equal(starts, 1);
+		pending = 1; total = 1;
+		await controller.stopAndSubmit();
+		assert.equal(controller.view.state, 'submission_pending');
+		await setup.setup();
+		assert.equal(starts, 1);
+		assert.match(messages.at(-1)!, /Show Assessment Status/);
+	});
 
 	test('exposes the configured Rails mode before pairing without creating a connection or sending requests', async () => {
 		await controller.dispose();

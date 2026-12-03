@@ -5,6 +5,7 @@ import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar 
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
+export const SET_UP_ASSESSMENT_COMMAND = 'ai-developer-tracker.setUpAssessment';
 export const PAIR_ASSESSMENT_COMMAND = 'ai-developer-tracker.pairAssessment';
 export const START_ASSESSMENT_COMMAND = 'ai-developer-tracker.startAssessment';
 export const SUBMIT_ASSESSMENT_COMMAND = 'ai-developer-tracker.stopAndSubmitAssessment';
@@ -12,9 +13,87 @@ export const ENABLE_ASSESSMENT_UPLOADS_COMMAND = 'ai-developer-tracker.enableAss
 export const REVOKE_ASSESSMENT_CREDENTIAL_COMMAND = 'ai-developer-tracker.revokeAssessmentCredential';
 export const ASSESSMENT_STATUS_COMMAND = 'ai-developer-tracker.showAssessmentStatus';
 
+interface AssessmentSetupUi {
+	readCode(options: vscode.InputBoxOptions): Thenable<string | undefined>;
+	confirmMock(): Promise<boolean>;
+	warn(message: string): void;
+	info(message: string): void;
+}
+
+export function createAssessmentSetupCommands(controller: Pick<AssessmentController, 'mode' | 'hasUnfinishedConnection' | 'view' | 'pair' | 'start'>,
+	mockEnabled: boolean, ui: AssessmentSetupUi) {
+	let running = false;
+	async function run(action: () => Promise<unknown>): Promise<void> {
+		if (running) { return; }
+		running = true;
+		try { await action(); } finally { running = false; }
+	}
+
+	async function pair(title: string): Promise<boolean> {
+		if (controller.mode === 'unavailable') {
+			ui.warn('Configure a trusted HTTPS assessment.apiOrigin in user settings and reload. No mock fallback is used.'); return false;
+		}
+		const existingConnection = 'This IDE already has an assessment connection. Use Show Assessment Status to continue.';
+		if (controller.hasUnfinishedConnection) { ui.info(existingConnection); return false; }
+		if (mockEnabled && !await ui.confirmMock()) { return false; }
+		const code = await ui.readCode({
+			title: title + (mockEnabled ? ' (local mock)' : ' (Rails)'),
+			password: true,
+			prompt: mockEnabled ? 'Dummy pairing code: DEMO-ASSESSMENT. Never enter real credentials.'
+				: 'Enter the pairing code shown on your assessment page after email verification.',
+			ignoreFocusOut: true,
+			validateInput: mockEnabled ? undefined : value => isRailsPairingCode(value.trim()) ? undefined
+				: 'Enter the 16-character pairing code from your assessment page. The 6-digit email OTP is used in the browser.'
+		});
+		if (code === undefined) { return false; }
+		if (controller.hasUnfinishedConnection) { ui.info(existingConnection); return false; }
+		await controller.pair(code.trim());
+		const view = controller.view;
+		if (view.reason === 'rejected') {
+			ui.warn(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
+				: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
+		} else if (view.reason === 'storage') {
+			ui.warn('Could not save the assessment connection securely. Check this IDE’s SecretStorage and local storage access before trying again.');
+		} else if (view.reason) {
+			ui.warn('Could not pair the assessment. Open Show Assessment Status for details.');
+		}
+		return view.state === 'paired' && !view.reason;
+	}
+
+	async function start(guided = false): Promise<void> {
+		await controller.start();
+		const diagnostic = controller.view.lastStart;
+		if (guided && diagnostic?.step === 'recording_consent_declined') {
+			ui.info('Assessment is paired. Run Set Up Assessment to review permissions again when you are ready.');
+		} else if (diagnostic?.status === 'failed') {
+			ui.warn(describeAssessmentStart(diagnostic) + ' See Output → AI Developer Tracker for the prerequisite sequence.');
+		}
+	}
+
+	function showActive(view: AssessmentView): void {
+		const deadline = view.deadline && new Date(view.deadline).toLocaleString();
+		ui.info((mockEnabled ? 'Local mock assessment is active.' : 'Assessment is active.')
+			+ (deadline ? ` Deadline: ${deadline}.` : ''));
+	}
+
+	async function setup(): Promise<void> {
+		const before = controller.view;
+		if (before.archiving || before.submissionInProgress || ['starting', 'stopping', 'submission_pending'].includes(before.state)) {
+			ui.info('Open Show Assessment Status to check the current assessment and its next action.'); return;
+		}
+		if (before.state === 'active') { showActive(before); return; }
+		if (!controller.hasUnfinishedConnection && !await pair('Set Up Assessment')) { return; }
+		await start(true);
+		const after = controller.view;
+		if (after.state === 'active') { showActive(after); }
+	}
+
+	return { pair: () => run(() => pair('Pair Assessment')), start: () => run(() => start()), setup: () => run(setup) };
+}
+
 export function formatAssessmentStatus(view: AssessmentView): string {
 	const backendStatus = view.mode === 'mock' ? 'LOCAL MOCK ONLY — no Rails backend connected.'
-		: view.mode === 'rails' ? view.state === 'unpaired' ? 'Rails assessment API configured. Use Pair Assessment to connect.'
+		: view.mode === 'rails' ? view.state === 'unpaired' ? 'Rails assessment API configured. Use Set Up Assessment to connect.'
 			: view.state === 'submitted' ? 'Rails assessment connected. Server submission confirmed.'
 				: 'Rails assessment connected. Submission requires durable evidence reconciliation and a verified server receipt.'
 			: 'Configure assessment.apiOrigin in user settings and reload to pair with Rails.';
@@ -38,6 +117,13 @@ export function formatAssessmentStatus(view: AssessmentView): string {
 }
 
 export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean, beforeSubmit: () => Promise<void> = async () => {}): vscode.Disposable[] {
+	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
+		readCode: options => vscode.window.showInputBox(options),
+		confirmMock: async () => (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
+			detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) === 'Use Local Mock',
+		info: message => { void vscode.window.showInformationMessage(message); },
+		warn: message => { void vscode.window.showWarningMessage(message); }
+	});
 	const submit = createSubmissionCommand(controller, beforeSubmit, {
 		withProgress: async task => vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
 			title: 'Assessment: Stop & Submit', cancellable: false }, progress => task(message => progress.report({ message }))),
@@ -53,48 +139,14 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 			if (accepted && controller.view.state === 'unpaired' && controller.view.archivedCount) { void vscode.window.showInformationMessage('Assessment connection archived locally. Submission is not implied. Ready to pair a new assessment; old evidence and credentials were retained.'); }
 			else if (accepted) { void vscode.window.showWarningMessage('Archive could not be confirmed. The connection remains blocked for recovery; evidence and credentials were preserved. Check Assessment Status, resolve local storage or active operations, and retry or reload.'); }
 		}),
-		vscode.commands.registerCommand(PAIR_ASSESSMENT_COMMAND, async () => {
-			if (controller.mode === 'unavailable') {
-				void vscode.window.showWarningMessage('Configure a trusted HTTPS assessment.apiOrigin in user settings and reload. No mock fallback is used.'); return;
-			}
-			const existingConnection = 'This IDE already has an assessment connection. Use Show Assessment Status to continue.';
-			if (controller.hasUnfinishedConnection) {
-				void vscode.window.showInformationMessage(existingConnection); return;
-			}
-			if (mockEnabled && (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
-				detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) !== 'Use Local Mock') { return; }
-			const code = await vscode.window.showInputBox({
-				title: mockEnabled ? 'Pair Assessment (local mock)' : 'Pair Assessment (Rails)',
-				password: true,
-				prompt: mockEnabled ? 'Dummy pairing code: DEMO-ASSESSMENT. Never enter real credentials.'
-					: 'Enter the pairing code shown on your assessment page after email verification.',
-				ignoreFocusOut: true,
-				validateInput: mockEnabled ? undefined : value => isRailsPairingCode(value.trim()) ? undefined
-					: 'Enter the 16-character pairing code from your assessment page. The 6-digit email OTP is used in the browser.'
-			});
-			if (code === undefined) { return; }
-			if (controller.hasUnfinishedConnection) {
-				void vscode.window.showInformationMessage(existingConnection); return;
-			}
-			await controller.pair(code.trim());
-			if (controller.view.reason === 'rejected') {
-				void vscode.window.showWarningMessage(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
-					: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
-			} else if (controller.view.reason === 'storage') {
-				void vscode.window.showWarningMessage('Could not save the assessment connection securely. Check this IDE’s SecretStorage and local storage access before trying again.');
-			} else if (controller.view.reason) {
-				void vscode.window.showWarningMessage('Could not pair the assessment. Open Show Assessment Status for details.');
-			}
-		}),
+		vscode.commands.registerCommand(SET_UP_ASSESSMENT_COMMAND, setup.setup),
+		vscode.commands.registerCommand(PAIR_ASSESSMENT_COMMAND, setup.pair),
 		vscode.commands.registerCommand(ENABLE_ASSESSMENT_UPLOADS_COMMAND, () => controller.enableUploads()),
 		vscode.commands.registerCommand(REVOKE_ASSESSMENT_CREDENTIAL_COMMAND, async () => {
 			if (await vscode.window.showWarningMessage('Revoke this assessment extension credential?', { modal: true,
 				detail: 'Stops local assessment recording and uploads, revokes evidence consent and the current Rails credential. Pending evidence stays encrypted and unacknowledged. This does not submit or finalize the assessment.' }, 'Revoke Credential') === 'Revoke Credential') { await controller.revokeCredential(); }
 		}),
-		vscode.commands.registerCommand(START_ASSESSMENT_COMMAND, async () => {
-			await controller.start(); const diagnostic = controller.view.lastStart;
-			if (diagnostic?.status === 'failed') { void vscode.window.showWarningMessage(describeAssessmentStart(diagnostic) + ' See Output → AI Developer Tracker for the prerequisite sequence.'); }
-		}),
+		vscode.commands.registerCommand(START_ASSESSMENT_COMMAND, setup.start),
 		vscode.commands.registerCommand(SUBMIT_ASSESSMENT_COMMAND, submit),
 		vscode.commands.registerCommand(ASSESSMENT_STATUS_COMMAND, async () => {
 			await controller.showStatus(); const view = controller.view;

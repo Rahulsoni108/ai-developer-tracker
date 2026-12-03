@@ -158,6 +158,7 @@ Command Palette titles and IDs match `package.json`.
 | AI Developer Tracker: Show Local Queue Health | `ai-developer-tracker.showQueueHealth` | Display pending counts, storage usage and recovery health. |
 | AI Developer Tracker: Show Recorded Event Summary | `ai-developer-tracker.showRecordedEventSummary` | Show event-type counts for the latest non-cancelled session's retained pending events. |
 | AI Developer Tracker: Archive Assessment Connection | `ai-developer-tracker.archiveAssessmentConnection` | Stop/drain and archive locally; preserve old evidence and credentials, then allow fresh pairing. Does not submit. |
+| AI Developer Tracker: Set Up Assessment | `ai-developer-tracker.setUpAssessment` | Pair if needed, then review permissions and start in the same flow. |
 | AI Developer Tracker: Pair Assessment | `ai-developer-tracker.pairAssessment` | Pair with configured trusted Rails HTTPS origin, or explicit local mock. |
 | AI Developer Tracker: Launch Assessment AI Session | `ai-developer-tracker.launchAssessmentAiSession` | Launch supported tracked Codex/Claude sessions under this recording’s explicit workflow scope. |
 | AI Developer Tracker: Connect Current AI Chat | `ai-developer-tracker.connectCurrentAiChat` | Select/verify one native Codex record, explicitly authorize it and capture only future activity. Requires the new Rails capability; no silent grant or history import. |
@@ -185,8 +186,8 @@ The event summary decrypts/validates inside the storage worker and returns only 
 1. A recruiter sends an invitation through the existing Rails application.
 2. The candidate opens the link, verifies email OTP and claims the interview on the existing Next.js website without creating an account.
 3. Choose **VS Code** or **Cursor** in the candidate guide. In that desktop editor, follow your organizer's installation instructions. If you received a VSIX, open **Extensions**, select the **…** menu, choose **Install from VSIX…**, and select the file. Open the assigned assessment folder in the same editor.
-4. Generate a pairing code in the verified assessment page. Open the editor's Command Palette with **Ctrl+Shift+P** on Windows/Linux or **⌘+Shift+P** on macOS. Run **AI Developer Tracker: Pair Assessment** and enter the short-lived, single-use code in its prompt.
-5. In the same editor, run **AI Developer Tracker: Start Assessment**. Read the notice for recording, upload, recruiter disclosure, processing and supported assessment-launched AI sessions. If you agree, select **Agree & Start Assessment** and approve the assigned workspace. Rails stores the permissions separately and establishes the official deadline once.
+4. Generate a pairing code on the verified assessment page. Open the editor's Command Palette with **Ctrl+Shift+P** on Windows/Linux or **⌘+Shift+P** on macOS. Run **AI Developer Tracker: Set Up Assessment** and enter the short-lived, single-use code in its prompt. An existing connection skips the code prompt.
+5. Read the workspace and permissions review that opens after pairing. Select **Agree & Start Assessment** only if you agree to the listed scope. Rails stores the permissions separately and establishes the official deadline once. If you close the review, run **Set Up Assessment** again in the same editor to resume.
 6. The extension records approved workspace and AI activity through privacy filtering and encrypted storage.
 7. Run **AI Developer Tracker: Stop & Submit Assessment**. Capture stops and flushes. Success requires durable event acknowledgments and server finalization. A network failure leaves submission pending.
 
@@ -209,7 +210,7 @@ Rails R4.1A–D provides a prepared VS Code mode and server-authoritative Start 
 
 ### Try the implemented local mock
 
-Enable `ai-developer-tracker.assessment.mock.enabled` in **user settings**, reload, run Pair Assessment, accept the local-mock warning and enter the dummy code `DEMO-ASSESSMENT`. Never enter a real invitation or credential into this demo.
+Enable `ai-developer-tracker.assessment.mock.enabled` in **user settings**, reload, run **Set Up Assessment**, accept the local-mock warning and enter the dummy code `DEMO-ASSESSMENT`. Never enter a real invitation or credential into this demo.
 
 Start Assessment exercises consent and authorization states. The mock does not upload or automatically acknowledge evidence, so Stop & Submit normally remains pending after capture. The in-memory mock server does not survive reload; retained metadata fails closed rather than inventing a new session. Automated recovery tests preserve the mock server while recreating extension-side components.
 
