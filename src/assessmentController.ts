@@ -18,6 +18,8 @@ export interface AssessmentSubmissionDiagnostic {
 	reason?: AssessmentFailure;
 }
 export interface AssessmentEvidence {
+	/** Seal already accepted batches while the current recording's approvals are available. */
+	prepareStopForSubmission?(localSessionId: string): void;
 	/** Stop has already happened. Drain all collectors/correlations before completing this local session. */
 	flushStopped(localSessionId: string): Promise<void>;
 	getStatus(localSessionIds: readonly string[]): Promise<AssessmentEvidenceStatus>;
@@ -236,7 +238,11 @@ export class AssessmentController {
 			try {
 				this.submissionStep('stop_capture');
 				const local = this.recording.sessionId;
-				this.set('stopping'); if (local) { this.recording.stop(); }
+				this.set('stopping');
+				if (local) {
+					this.evidence.prepareStopForSubmission?.(local);
+					this.recording.stop();
+				}
 				this.submissionStep('save_intent');
 				await this.save('submission_pending'); // Durable intent prevents recording restart even if closure fails.
 				this.submissionStep('disable_delivery');

@@ -791,7 +791,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 
 	const flushStoppedRecording = async (stoppedSession: string | undefined): Promise<void> => {
-		await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeNativeIde?.flush(); await activeCodexReader?.flush(); await activeCodexParser?.flush();
+		await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeNativeIde?.flush(stoppedSession); await activeCodexReader?.flush(); await activeCodexParser?.flush();
 		await activeClaudeParser?.flush(); await activeDiscovery?.flush(); await activeClaudeParser?.finishRecording();
 		await correlator.finishSession(stoppedSession); await writer.flush(); await writer.completeSession(stoppedSession);
 		if (stoppedSession) { await queue?.suspendDisclosureCapture(stoppedSession, undefined, true); }
@@ -829,6 +829,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		recover: (auth, ids, signal) => activeWorkflow!.recover(auth, ids, signal)
 	} : undefined;
 	const assessment = new AssessmentController(assessmentApi, assessmentStore, recording, {
+		prepareStopForSubmission: id => activeNativeIde?.prepareStopForSubmission(id),
 		flushStopped: async id => {
 			await flushStoppedRecording(id);
 			if (writer.isDegraded || !queue) { throw new AssessmentApiError('storage'); }

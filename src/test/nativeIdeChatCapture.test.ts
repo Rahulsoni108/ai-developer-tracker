@@ -130,6 +130,7 @@ suite('Native IDE chat capture', () => {
 			await capture.connect(recording.sessionId!, old, async () => true);
 			previousPoll = capture.poll();
 			await entered;
+			capture.prepareStopForSubmission(recording.sessionId!);
 			recording.stop();
 			await recording.start();
 			const id = recording.sessionId!;
@@ -141,6 +142,42 @@ suite('Native IDE chat capture', () => {
 			await previousPoll;
 			assert.equal(events.length, 1);
 		} finally { resolve(); await previousPoll; capture.dispose(); recording.dispose(); }
+	});
+
+	test('Stop & Submit cannot drain an accepted batch after provider permission is withdrawn', async () => {
+		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
+		const firstWrite = deferred();
+		const releaseWrite = deferred();
+		let allowed = true;
+		let now = start;
+		let writes = 0;
+		const capture = new NativeIdeChatCapture(recording, { write: async () => {
+			writes++; firstWrite.resolve(); await releaseWrite.promise;
+		}, flush: async () => {} }, {
+			permits: () => allowed, enrollNative: async () => new Date(start).toISOString()
+		}, () => {}, () => now);
+		const chat: NativeIdeChat = { provider: 'cursor', updatedAt: start,
+			identity: { sourceSessionId: randomUUID(), workspaceId, sourceFileReference: 'cursor-file:' + 'b'.repeat(64), createdAt: new Date(start).toISOString() },
+			read: async () => [
+				{ id: 'turn', role: 'prompt', timestampMs: start + 1, text: 'Synthetic prompt' },
+				{ id: 'turn', role: 'response', timestampMs: start + 2, text: 'Synthetic response' }
+			] };
+		let poll: Promise<void> | undefined;
+		try {
+			await recording.start();
+			const id = recording.sessionId!;
+			await capture.connect(id, chat, async () => true);
+			now = start + 3;
+			poll = capture.poll();
+			await firstWrite.promise;
+			allowed = false;
+			capture.prepareStopForSubmission(id);
+			recording.stop();
+			assert.deepEqual(capture.getApprovals(id, 'cursor'), []);
+			releaseWrite.resolve();
+			await capture.flush(id);
+			assert.equal(writes, 1);
+		} finally { releaseWrite.resolve(); await poll; capture.dispose(); recording.dispose(); }
 	});
 
 	test('an approved Copilot chat recovers from a missing file without repeating events or confirmation', async () => {

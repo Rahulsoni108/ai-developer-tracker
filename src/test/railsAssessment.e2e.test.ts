@@ -29,6 +29,8 @@ import { parseRailsControlResponse } from '../railsControlResponse';
 import { LOCAL_QUEUE_FILENAME } from '../localEventQueue';
 import { EventBatchManager } from '../eventBatchManager';
 import { EventUploader } from '../eventUploader';
+import { NativeIdeChatCapture } from '../nativeIdeChatCapture';
+import type { NativeIdeChat } from '../nativeIdeChatSources';
 
 const BASE = '/api/v2/coding_session/extension';
 const WORKSPACE = 'a'.repeat(64);
@@ -48,6 +50,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 	let certificates: string; let cert: string; let key: string; let fixture: Record<string, Record<string, unknown>>;
 	let root: string; let server: Server; let origin: string; let api: RailsAssessmentApiClient;
 	let queue: AsyncLocalEventQueue; let persistence: EventPersistence; let recording: RecordingController;
+	let nativeCapture: NativeIdeChatCapture | undefined;
 	let controller: AssessmentController; let delivery: AssessmentEventDelivery; let store: AssessmentConnectionStore;
 	let secrets: Map<string, string>; let state: Map<string, unknown>; let uploadConsent: boolean; let recordingConsent: boolean;
 	let receipts: Map<string, Record<string, unknown>>; let requests: { path: string; method: string; body: Record<string, unknown>; authenticated: boolean }[];
@@ -69,9 +72,13 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		queue = await AsyncLocalEventQueue.open(storage(), [], {}, { get: async name => secrets.get(name), store: async (name, value) => { secrets.set(name, value); } });
 		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => recordingConsent);
 		persistence = new EventPersistence(queue, new JsonlWriter(join(root, 'diagnostics.jsonl')));
-		persistence.attachRecording(recording, () => ({ approvedWorkspaceIds: [WORKSPACE],
+		persistence.attachRecording(recording, id => ({ approvedWorkspaceIds: [WORKSPACE],
 			confirmedCodexSessions: [{ sourceSessionId: 'dummy-codex', workspaceId: WORKSPACE }], codexContentConsent: true,
-			confirmedClaudeSessions: [{ sourceSessionId: 'dummy-claude', workspaceId: WORKSPACE }], claudeContentConsent: true }));
+			confirmedClaudeSessions: [{ sourceSessionId: 'dummy-claude', workspaceId: WORKSPACE }], claudeContentConsent: true,
+			confirmedCursorSessions: nativeCapture?.getApprovals(id, 'cursor') ?? [],
+			cursorContentConsent: !!nativeCapture?.getApprovals(id, 'cursor').length,
+			confirmedCopilotSessions: nativeCapture?.getApprovals(id, 'copilot') ?? [],
+			copilotContentConsent: !!nativeCapture?.getApprovals(id, 'copilot').length }));
 		store = new AssessmentConnectionStore({ get: <T>(name: string, fallback?: T) => (state.get(name) ?? fallback) as T,
 			update: async (name, value) => { state.set(name, structuredClone(value)); } }, {
 			get: async name => secrets.get(name), store: async (name, value) => { secrets.set(name, value); }, delete: async name => { secrets.delete(name); }
@@ -79,7 +86,8 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		delivery = new AssessmentEventDelivery(queue, store, api, () => {}, () => new HttpsEventTransport(cert),
 			{ baseDelayMs: 100, maxDelayMs: 200, timeoutMs: 500, maxBytes: 16384 });
 		controller = new AssessmentController(api, store, recording, {
-			flushStopped: async id => { await persistence.flush(); await persistence.completeSession(id); },
+			prepareStopForSubmission: id => nativeCapture?.prepareStopForSubmission(id),
+			flushStopped: async id => { await nativeCapture?.flush(id); await persistence.flush(); await persistence.completeSession(id); },
 			freezeFinalization: (scope, existingOnly) => queue.freezeFinalization(scope, existingOnly),
 			getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {}
 		}, async hostname => { assert.equal(hostname, '127.0.0.1'); return uploadConsent; }, () => {}, 1500,
@@ -232,9 +240,75 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		api = new RailsAssessmentApiClient(origin, new HttpsEventTransport(cert), 1000); await makePipeline();
 	});
 	teardown(async () => {
-		holdUpload?.(); await stopPipeline(); api.dispose(); server.closeAllConnections();
+		nativeCapture?.dispose(); nativeCapture = undefined; holdUpload?.(); await stopPipeline(); api.dispose(); server.closeAllConnections();
 		await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true });
 	});
+
+	for (const provider of ['cursor', 'copilot'] as const) {
+		test(`drains the accepted ${provider} batch before Stop & Submit finalizes`, async () => {
+			await pairStart();
+			await delivery.disable();
+			const id = recording.sessionId!;
+			const started = Date.now();
+			let now = started;
+			let reads = 0;
+			let enteredWrite!: () => void;
+			const firstWrite = new Promise<void>(resolve => { enteredWrite = resolve; });
+			let releaseWrite!: () => void;
+			const heldWrite = new Promise<void>(resolve => { releaseWrite = resolve; });
+			let writes = 0;
+			nativeCapture = new NativeIdeChatCapture(recording, { write: async event => {
+				if (++writes === 1) {
+					const persist = persistence.write(event);
+					enteredWrite();
+					await heldWrite;
+					await persist;
+				} else { await persistence.write(event); }
+			}, flush: () => persistence.flush() }, {
+				permits: sessionId => recording.sessionId === sessionId && recording.isRecording,
+				enrollNative: async () => new Date(started).toISOString()
+			}, () => {}, () => now);
+			const chat: NativeIdeChat = { provider, updatedAt: started,
+				identity: { sourceSessionId: randomUUID(), workspaceId: WORKSPACE, sourceFileReference: provider + '-file:' + 'b'.repeat(64), createdAt: new Date(started).toISOString() },
+				read: async () => ++reads === 1 ? [] : [
+					{ id: 'turn', role: 'prompt', text: 'Synthetic prompt', timestampMs: started + 1 },
+					{ id: 'turn', role: 'response', text: 'Synthetic reply', timestampMs: started + 2 },
+					{ id: 'future', role: 'prompt', text: 'Outside the accepted batch', timestampMs: started + 100 }
+				] };
+			let poll: Promise<void> | undefined;
+			let submit: Promise<void> | undefined;
+			try {
+				await nativeCapture.connect(id, chat, async () => true);
+				now = started + 5;
+				poll = nativeCapture.poll();
+				await firstWrite;
+				submit = controller.stopAndSubmit();
+				await until(() => controller.view.lastSubmission?.step === 'flush_capture', 'submission waits for the accepted batch');
+				assert.equal(recording.isRecording, false);
+				assert.equal(finalized, undefined);
+				await nativeCapture.poll();
+				assert.equal(reads, 2);
+				now = started + 200;
+				releaseWrite();
+				await submit;
+				assert.equal(writes, 2);
+				const frozen = await queue.freezeFinalization({ codingSessionId: currentSessionId, origin, requestId: metadata().submitRequestId,
+					localRecordingSessionIds: [id] }, true);
+				assert.equal(frozen.recordings[0].event_count, 2);
+				if (controller.view.state !== 'submitted') {
+					await until(async () => (await queue.getSessionEvidenceStatus([id])).pendingEvents === 0, 'durable native chat acknowledgment');
+					await controller.stopAndSubmit();
+				}
+				assert.equal(controller.view.state, 'submitted', JSON.stringify({ view: controller.view, writes }));
+				const events = received.flatMap(batch => batch.events);
+				assert.deepEqual(events.map(event => [event.source, event.eventType]), [
+					[provider, 'ai.prompt.submitted'], [provider, 'ai.response.completed']
+				]);
+				assert.equal(finalized!.recordings[0].event_count, 2);
+				assert.equal(finalized!.recordings[0].event_ids_sha256, canonicalSha256(events.map(event => event.eventId).sort()));
+			} finally { releaseWrite(); await poll; await submit; }
+		});
+	}
 
 	async function grantCodeDisclosure(): Promise<{ client: RailsDisclosureConsentClient; coordinator: AssessmentDisclosureConsent; grant: import('../assessmentDisclosure').DisclosureState }> {
 		const client = new RailsDisclosureConsentClient(new HttpsEventTransport(cert), 1000);

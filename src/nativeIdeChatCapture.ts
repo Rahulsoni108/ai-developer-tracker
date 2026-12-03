@@ -16,11 +16,16 @@ interface Capture {
 	seen: Set<string>;
 	failedReads: number;
 }
+interface AcceptedBatch {
+	capture: Capture;
+	draining: boolean;
+}
 
 export class NativeIdeChatCapture {
 	private readonly captures = new Map<NativeIdeProvider, Capture>();
 	private readonly connecting = new Map<NativeIdeProvider, { recordingId: string }>();
 	private readonly batches = new Map<string, Promise<void>>();
+	private readonly acceptedBatches = new Map<string, AcceptedBatch>();
 	private readonly listener: { dispose(): void };
 	private readonly timer: ReturnType<typeof setInterval>;
 	private generation = 0;
@@ -37,6 +42,12 @@ export class NativeIdeChatCapture {
 	}
 
 	getApprovals(id: string, provider: NativeIdeProvider): { sourceSessionId: string; workspaceId: string }[] {
+		const batch = this.acceptedBatches.get(id);
+		if (batch?.draining && batch.capture.chat.provider === provider) {
+			// EventPersistence snapshots this exact source as the recording stops.
+			const { sourceSessionId, workspaceId } = batch.capture.chat.identity;
+			return [{ sourceSessionId, workspaceId }];
+		}
 		const capture = this.captures.get(provider);
 		if (!capture || capture.failedReads || capture.recordingId !== id || !this.current(id, provider)) { return []; }
 		const { sourceSessionId, workspaceId } = capture.chat.identity;
@@ -100,6 +111,16 @@ export class NativeIdeChatCapture {
 		return !this.disposed && this.recording.isRecording && this.recording.sessionId === id && this.workflow.permits(id, provider);
 	}
 
+	/** Called synchronously before Stop & Submit stops recording and clears live grants. */
+	prepareStopForSubmission(id: string): void {
+		const batch = this.acceptedBatches.get(id);
+		if (!batch) { return; }
+		const provider = batch.capture.chat.provider;
+		if (this.captures.get(provider) === batch.capture && !batch.capture.failedReads && this.current(id, provider)) {
+			batch.draining = true;
+		}
+	}
+
 	poll(): Promise<void> {
 		const id = this.recording.sessionId;
 		if (!id || this.disposed) { return Promise.resolve(); }
@@ -127,17 +148,22 @@ export class NativeIdeChatCapture {
 				capture.failedReads = 0;
 				this.notice(provider, 'recovered');
 			}
+			const acceptedAt = this.now();
+			const batch = { capture, draining: false };
+			this.acceptedBatches.set(id, batch);
 			try {
 				for (const message of messages.sort((a, b) => a.timestampMs - b.timestampMs)) {
-					if (!authorized() || capture.failedReads) { break; }
+					if (this.disposed || (!batch.draining && (!authorized() || capture.failedReads))) { break; }
 					const key = message.role + ':' + message.id;
-					if (message.timestampMs <= capture.sinceMs || message.timestampMs > this.now() || capture.seen.has(key)) { continue; }
+					if (message.timestampMs <= capture.sinceMs || message.timestampMs > acceptedAt || capture.seen.has(key)) { continue; }
 					if (capture.seen.size >= 4096) { throw new Error('Chat capture limit reached'); }
 					await this.write(capture, message);
 					capture.seen.add(key);
 				}
 			} catch {
 				this.interrupt(provider, capture);
+			} finally {
+				this.acceptedBatches.delete(id);
 			}
 		}
 	}
@@ -170,7 +196,10 @@ export class NativeIdeChatCapture {
 			: createCopilotEvent({ ...event, payload: { ...payload, sourceRecord: { ...record, recordType: prompt ? 'copilot_turn' : 'copilot_message' } } }));
 	}
 
-	async flush(): Promise<void> { await Promise.all(this.batches.values()); }
+	async flush(id?: string): Promise<void> {
+		if (id) { await this.batches.get(id); }
+		else { await Promise.all(this.batches.values()); }
+	}
 
 	dispose(): void {
 		this.disposed = true;
@@ -178,5 +207,6 @@ export class NativeIdeChatCapture {
 		this.listener.dispose();
 		this.captures.clear();
 		this.connecting.clear();
+		this.acceptedBatches.clear();
 	}
 }
