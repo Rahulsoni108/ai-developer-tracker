@@ -85,10 +85,10 @@ Details: [privacy filtering](docs/privacy-filter.md), [encrypted storage](docs/l
 
 ### Requirements
 
-- VS Code compatible with the manifest requirement `^1.140.0`, using a Node-based extension host with built-in `node:sqlite` support. This is not a web extension.
+- Desktop VS Code or Cursor with a VS Code-compatible extension API satisfying the packaged manifest requirement `^1.125.0` and a Node-based extension host with built-in `node:sqlite` support. Cursor's app version uses a separate version number; check its embedded VS Code version in **About Cursor**.
 - Node.js 24.x and npm are recommended for local development, matching the Node type definitions. No external SQLite server or native npm addon installation is required.
-- A local file workspace and working VS Code SecretStorage. Remote/virtual workspaces and platform-specific behavior need separate verification.
-- For manual AI capture: a compatible Codex installation, or Claude Code supporting the mechanisms described in [Claude integration](docs/claude-code-integration.md). Claude capture also requires Node.js on VS Code's PATH.
+- A local file workspace and working extension SecretStorage. Remote/virtual workspaces and platform-specific behavior need separate verification.
+- For manual AI capture: a compatible Codex installation, or Claude Code supporting the mechanisms described in [Claude integration](docs/claude-code-integration.md). Claude capture also requires Node.js on the editor's PATH.
 - For the full automated suite: a desktop test environment, local IPC/HTTPS socket permissions, and `openssl` on PATH supporting `req -addext` for the temporary HTTPS test certificate.
 
 Automated AI/assessment tests need no Claude subscription or real backend. The test runner may download VS Code when its runtime is not cached.
@@ -184,16 +184,15 @@ The event summary decrypts/validates inside the storage worker and returns only 
 
 1. A recruiter sends an invitation through the existing Rails application.
 2. The candidate opens the link, verifies email OTP and claims the interview on the existing Next.js website without creating an account.
-3. The candidate connects VS Code using a short-lived pairing code issued after verification.
-4. Start Assessment presents one explicit notice for recording, upload, recruiter disclosure, processing and supported assessment-launched AI sessions; Rails persists the permissions separately.
-5. The candidate clicks **Start Assessment** in VS Code.
-6. Rails authorizes the start and establishes the official deadline exactly once; reconnects/restarts must not reset it.
-7. The extension records approved workspace and AI activity through privacy filtering and encrypted storage.
-8. The candidate clicks **Stop & Submit Assessment**. Capture stops and flushes; durable event acknowledgments and server finalization are required before success. Network failure leaves submission pending.
+3. Choose **VS Code** or **Cursor** in the candidate guide. In that desktop editor, follow your organizer's installation instructions. If you received a VSIX, open **Extensions**, select the **…** menu, choose **Install from VSIX…**, and select the file. Open the assigned assessment folder in the same editor.
+4. Generate a pairing code in the verified assessment page. Open the editor's Command Palette with **Ctrl+Shift+P** on Windows/Linux or **⌘+Shift+P** on macOS. Run **AI Developer Tracker: Pair Assessment** and enter the short-lived, single-use code in its prompt.
+5. In the same editor, run **AI Developer Tracker: Start Assessment**. Read the notice for recording, upload, recruiter disclosure, processing and supported assessment-launched AI sessions. If you agree, select **Agree & Start Assessment** and approve the assigned workspace. Rails stores the permissions separately and establishes the official deadline once.
+6. The extension records approved workspace and AI activity through privacy filtering and encrypted storage.
+7. Run **AI Developer Tracker: Stop & Submit Assessment**. Capture stops and flushes. Success requires durable event acknowledgments and server finalization. A network failure leaves submission pending.
 
 **Submission progress and recovery:** Stop & Submit displays the current step in a progress
 notification and the status bar, ending with confirmation only after the Rails receipt is
-verified. Keep VS Code open while it runs. If an attempt cannot finish, follow the specific
+verified. Keep your editor open while it runs. If an attempt cannot finish, follow the specific
 network, upload-permission, authentication or local-storage instructions. **Retry Stop &
 Submit** always requires your explicit action and preserves the same submission request
 and evidence manifests. After reload, an incomplete submission is shown as needing recovery;
