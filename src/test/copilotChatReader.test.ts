@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -80,6 +80,38 @@ suite('Copilot Chat Reader', () => {
 	});
 
 	suite('Session file reading & prospective filtering', () => {
+		test('untimed and pre-assessment turns never qualify through a newer completion time', async () => {
+			const file = join(testDir, 'time-boundary.jsonl');
+			const turn = (requestId: string, timestamp?: unknown) => ({ requestId, timestamp, message: 'question',
+				response: ['answer'], modelState: { value: 1, completedAt: 13_000 } });
+			await writeFile(file, JSON.stringify({ kind: 0, v: { requests: [
+				turn('missing'), turn('string', '12000'), turn('fraction', 12_000.5), turn('old', 9_000), turn('boundary', 10_000), turn('fresh', 12_000)
+			] } }) + '\n');
+			const reader = new CopilotChatReader({ chatSessionsDir: testDir, startTimestampMs: 10_000 });
+			const batch = await reader.readOnce();
+			assert.deepEqual(batch.prompts.map(prompt => prompt.requestId), ['fresh']);
+			assert.deepEqual(batch.responses.map(reply => reply.requestId), ['fresh']);
+			reader.dispose();
+		});
+
+		test('holds a partial reply until its final splice and completed state and deduplicates subsequent polls', async () => {
+			const file = join(testDir, 'completion.jsonl');
+			const line = (value: object) => JSON.stringify(value) + '\n';
+			await writeFile(file, line({ kind: 0, v: { requests: [{ requestId: 'request', responseId: 'same-reply', timestamp: 11_000,
+				message: 'new question', response: [{ value: 'partial' }], modelState: { value: 0 } }] } }));
+			const reader = new CopilotChatReader({ chatSessionsDir: testDir, startTimestampMs: 10_000 });
+			assert.deepEqual((await reader.readOnce()).responses, []);
+			await appendFile(file, line({ kind: 2, k: ['requests', 0, 'response'], i: 0, v: [{ value: 'final answer' }] }));
+			assert.deepEqual((await reader.readOnce()).responses, []);
+			const complete = line({ kind: 1, k: ['requests', 0, 'modelState'], v: { value: 1, completedAt: 13_000 } });
+			await appendFile(file, complete);
+			assert.deepEqual((await reader.readOnce()).responses.map(reply => [reply.responseId, reply.text, reply.timestampMs]),
+				[['same-reply', 'final answer', 13_000]]);
+			await appendFile(file, complete);
+			assert.deepEqual((await reader.readOnce()).responses, []);
+			reader.dispose();
+		});
+
 		test('ignores historical chat turns created before assessment start time', async () => {
 			const assessmentStart = 10_000;
 			const sessionFile = join(testDir, 'session-1.jsonl');
@@ -95,7 +127,7 @@ suite('Copilot Chat Reader', () => {
 							message: { text: 'Old historical prompt' },
 							response: [{ value: 'Old historical answer' }],
 							responseId: 'resp-old',
-							modelState: { completedAt: 6_000 }
+							modelState: { value: 1, completedAt: 6_000 }
 						}
 					]
 				}
@@ -129,7 +161,7 @@ suite('Copilot Chat Reader', () => {
 							message: { text: 'How do I sort an array?' },
 							response: [{ value: 'Use Array.prototype.sort().' }],
 							responseId: 'resp-new',
-							modelState: { completedAt: 13_000 }
+							modelState: { value: 1, completedAt: 13_000 }
 						}
 					]
 				}
@@ -272,7 +304,8 @@ suite('Copilot Chat Reader', () => {
 						requestId: 'r-poll',
 						timestamp: 50,
 						message: { text: 'Ping' },
-						response: [{ value: 'Pong' }]
+						response: [{ value: 'Pong' }],
+						modelState: { value: 1 }
 					}]
 				}
 			}) + '\n');

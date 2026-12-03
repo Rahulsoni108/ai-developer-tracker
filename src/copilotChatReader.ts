@@ -1,5 +1,6 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { completedCopilotResponseTimestamp, copilotRequestTimestamp, replayCopilotRequests } from './nativeCopilotSessionLog';
 
 export interface CopilotReaderOptions {
 	/** Absolute path to workspace chatSessions directory */
@@ -43,19 +44,6 @@ export interface CopilotReadBatch {
 	prompts: CopilotPromptRecord[];
 	responses: CopilotResponseRecord[];
 	latestTimestampMs: number;
-}
-
-interface RawRequest {
-	requestId?: string;
-	timestamp?: number;
-	responseId?: string;
-	responseTimestamp?: number;
-	message?: unknown;
-	response?: unknown;
-	modelState?: {
-		value?: number;
-		completedAt?: number;
-	};
 }
 
 /**
@@ -112,6 +100,7 @@ export function extractResponseText(responseItems: unknown): string {
 		}
 
 		const obj = item as Record<string, unknown>;
+		if (obj.kind !== undefined && obj.kind !== 'markdownContent') { continue; }
 		if (typeof obj.value === 'string') {
 			parts.push(obj.value);
 		} else if (obj.value && typeof obj.value === 'object' && typeof (obj.value as Record<string, unknown>).value === 'string') {
@@ -138,7 +127,7 @@ export class CopilotChatReader {
 
 	private readonly seenRequestIds = new Set<string>();
 	private readonly seenResponseIds = new Set<string>();
-	private readonly fileMtimes = new Map<string, number>();
+	private readonly fileVersions = new Map<string, string>();
 	private pollTimer?: ReturnType<typeof setInterval>;
 	private disposed = false;
 	private polling = false;
@@ -198,7 +187,7 @@ export class CopilotChatReader {
 	dispose(): void {
 		this.disposed = true;
 		this.stop();
-		this.fileMtimes.clear();
+		this.fileVersions.clear();
 		this.seenRequestIds.clear();
 		this.seenResponseIds.clear();
 	}
@@ -242,15 +231,15 @@ export class CopilotChatReader {
 				continue;
 			}
 
-			const prevMtime = this.fileMtimes.get(fullPath);
-			if (prevMtime !== undefined && prevMtime === fileStat.mtimeMs) {
+			const version = fileStat.mtimeMs + ':' + fileStat.size;
+			if (this.fileVersions.get(fullPath) === version) {
 				// File hasn't changed since last read
 				continue;
 			}
 
 			try {
 				const fileContent = await readFile(fullPath, 'utf8');
-				this.fileMtimes.set(fullPath, fileStat.mtimeMs);
+				this.fileVersions.set(fullPath, version);
 
 				const { prompts, responses } = this.parseSessionFile(filename, fileContent);
 				for (const prompt of prompts) {
@@ -280,91 +269,41 @@ export class CopilotChatReader {
 		};
 	}
 
-	/**
-	 * Parses a session .jsonl file, handling both initial snapshot (kind 0) and patches (kind 1).
-	 */
 	private parseSessionFile(filename: string, content: string): { prompts: CopilotPromptRecord[]; responses: CopilotResponseRecord[] } {
 		const prompts: CopilotPromptRecord[] = [];
 		const responses: CopilotResponseRecord[] = [];
-		const fileSessionId = filename.replace(/\.jsonl$/, '');
-
-		const lines = content.split('\n');
-		let currentSessionId = fileSessionId;
-		const requests: RawRequest[] = [];
-
-		for (const line of lines) {
-			const trimmed = line.trim();
-			if (!trimmed) {
-				continue;
-			}
-
-			try {
-				const entry = JSON.parse(trimmed);
-				if (entry.kind === 0 && entry.v) {
-					if (typeof entry.v.sessionId === 'string' && entry.v.sessionId) {
-						currentSessionId = entry.v.sessionId;
-					}
-					if (Array.isArray(entry.v.requests)) {
-						requests.push(...entry.v.requests);
-					}
-				} else if (entry.kind === 1 && Array.isArray(entry.k)) {
-					// Check if a patch updates a request
-					if (entry.k[0] === 'requests' && typeof entry.k[1] === 'number') {
-						const index = entry.k[1];
-						if (requests[index]) {
-							if (entry.k[2] === 'response') {
-								requests[index].response = entry.v;
-							} else if (entry.k[2] === 'modelState') {
-								requests[index].modelState = entry.v;
-							}
-						}
-					}
-				}
-			} catch (parseError) {
-				this.options.onDiagnostic?.('json_parse_error', parseError);
-			}
+		const lines = content.split('\n').slice(0, -1);
+		let sessionId: string;
+		let requests: ReturnType<typeof replayCopilotRequests>;
+		try {
+			const initial = JSON.parse(lines.shift() ?? 'null');
+			if (!initial && !lines.length) { return { prompts, responses }; }
+			if (initial?.kind !== 0 || !Array.isArray(initial.v?.requests)) { throw new Error('Invalid Copilot chat snapshot'); }
+			sessionId = typeof initial.v.sessionId === 'string' && initial.v.sessionId ? initial.v.sessionId : filename.replace(/\.jsonl$/, '');
+			requests = replayCopilotRequests(initial.v.requests, lines);
+		} catch (error) {
+			this.options.onDiagnostic?.('json_parse_error', error);
+			return { prompts, responses };
 		}
 
-		// Process collected requests
-		for (const req of requests) {
-			const reqId = req.requestId ?? `${currentSessionId}_${req.timestamp ?? Date.now()}`;
-			const promptText = extractPromptText(req.message);
-			const promptTimestamp = typeof req.timestamp === 'number' ? req.timestamp : this.options.startTimestampMs;
-
-			// Check prospective filter for prompt
-			if (promptTimestamp >= this.options.startTimestampMs && promptText && !this.seenRequestIds.has(reqId)) {
-				this.seenRequestIds.add(reqId);
-				prompts.push({
-					sessionId: currentSessionId,
-					requestId: reqId,
-					text: promptText,
-					timestampMs: promptTimestamp,
-					source: 'copilot_prompt'
-				});
+		for (const request of requests) {
+			const promptTimestamp = copilotRequestTimestamp(request, this.options.startTimestampMs);
+			if (promptTimestamp === undefined) { continue; }
+			const requestId = typeof request.requestId === 'string' && request.requestId ? request.requestId : `${sessionId}_${promptTimestamp}`;
+			const key = JSON.stringify([sessionId, requestId]);
+			const promptText = extractPromptText(request.message);
+			if (promptText && !this.seenRequestIds.has(key)) {
+				this.seenRequestIds.add(key);
+				prompts.push({ sessionId, requestId, text: promptText, timestampMs: promptTimestamp, source: 'copilot_prompt' });
 			}
 
-			// Check response
-			const responseText = extractResponseText(req.response);
-			if (responseText) {
-				const respId = req.responseId ?? `${reqId}_response`;
-				const respTimestamp = typeof req.modelState?.completedAt === 'number'
-					? req.modelState.completedAt
-					: typeof req.responseTimestamp === 'number'
-						? req.responseTimestamp
-						: promptTimestamp;
-
-				if (respTimestamp >= this.options.startTimestampMs && !this.seenResponseIds.has(respId)) {
-					this.seenResponseIds.add(respId);
-					responses.push({
-						sessionId: currentSessionId,
-						requestId: reqId,
-						responseId: respId,
-						text: responseText,
-						timestampMs: respTimestamp,
-						source: 'copilot_response'
-					});
-				}
-			}
+			const responseTimestamp = completedCopilotResponseTimestamp(request, promptTimestamp);
+			if (responseTimestamp === undefined || this.seenResponseIds.has(key)) { continue; }
+			const responseText = extractResponseText(request.response);
+			if (!responseText.trim()) { continue; }
+			const responseId = typeof request.responseId === 'string' && request.responseId ? request.responseId : `${requestId}_response`;
+			this.seenResponseIds.add(key);
+			responses.push({ sessionId, requestId, responseId, text: responseText, timestampMs: responseTimestamp, source: 'copilot_response' });
 		}
 
 		return { prompts, responses };

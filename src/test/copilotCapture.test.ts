@@ -110,7 +110,7 @@ suite('Copilot Capture Controller', () => {
 						message: { text: 'How do I optimize SQL queries?' },
 						response: [{ value: 'Add appropriate composite indexes.' }],
 						responseId: 'resp-live-1',
-						modelState: { completedAt: Date.now() + 20 }
+						modelState: { value: 1, completedAt: Date.now() + 20 }
 					}
 				]
 			}

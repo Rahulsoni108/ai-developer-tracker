@@ -3,7 +3,7 @@ import type { NativeIdeMessage } from './nativeIdeChatSources';
 const MAX_REQUESTS = 2048;
 const MAX_TEXT = 24000;
 const COMPLETE = 1;
-const REQUEST_FIELDS = new Set(['message', 'timestamp', 'response', 'modelState',
+const REQUEST_FIELDS = new Set(['message', 'timestamp', 'response', 'responseId', 'responseTimestamp', 'modelState', 'result', 'responseErrorDetails',
 	'isHidden', 'hiddenFromTranscript', 'requestHiddenFromTranscript', 'isSystemInitiated', 'isCanceled']);
 
 type Data = Record<string, unknown>;
@@ -25,18 +25,8 @@ function markdown(part: unknown): string {
 	return typeof text === 'string' ? text : '';
 }
 
-export function readCopilotMessages(text: string, expectedId: string, sinceMs: number): { createdAt: number; messages: NativeIdeMessage[] } {
-	const lines = text.split('\n');
-	// The editor may still be appending the last mutation.
-	lines.pop();
-	const initial = object(JSON.parse(lines.shift() ?? 'null'));
-	const session = object(initial?.v);
-	const createdAt = session?.creationDate;
-	if (initial?.kind !== 0 || !session || session.sessionId !== expectedId || (session.version !== 2 && session.version !== 3)
-		|| typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt <= 0 || !Array.isArray(session.requests)) {
-		throw new Error('Copilot session cannot be verified');
-	}
-	let requests: unknown[] = session.requests;
+export function replayCopilotRequests(requests: unknown[], lines: readonly string[]): Data[] {
+	if (requests.length > MAX_REQUESTS) { throw new Error('Copilot request limit reached'); }
 	for (const line of lines) {
 		if (!line.trim()) { continue; }
 		const mutation = object(JSON.parse(line));
@@ -65,23 +55,50 @@ export function readCopilotMessages(text: string, expectedId: string, sinceMs: n
 		}
 		if (requests.length > MAX_REQUESTS) { throw new Error('Copilot request limit reached'); }
 	}
-	if (requests.length > MAX_REQUESTS) { throw new Error('Copilot request limit reached'); }
+	return requests.map(object).filter(request => request !== undefined);
+}
+
+function isTimestamp(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
+}
+
+export function copilotRequestTimestamp(request: Data, sinceMs: number): number | undefined {
+	const timestamp = request.timestamp;
+	return isTimestamp(timestamp) && timestamp > sinceMs && !request.isHidden && !request.hiddenFromTranscript
+		&& !request.requestHiddenFromTranscript && !request.isSystemInitiated ? timestamp : undefined;
+}
+
+export function completedCopilotResponseTimestamp(request: Data, requestTimestamp: number): number | undefined {
+	const state = object(request.modelState);
+	if (state?.value !== COMPLETE || request.isCanceled || object(request.result)?.errorDetails || request.responseErrorDetails) { return undefined; }
+	const timestamp = state.completedAt ?? request.responseTimestamp ?? requestTimestamp;
+	return isTimestamp(timestamp) && timestamp >= requestTimestamp ? timestamp : undefined;
+}
+
+export function readCopilotMessages(text: string, expectedId: string, sinceMs: number): { createdAt: number; messages: NativeIdeMessage[] } {
+	// The editor may still be appending the last mutation.
+	const lines = text.split('\n').slice(0, -1);
+	const initial = object(JSON.parse(lines.shift() ?? 'null'));
+	const session = object(initial?.v);
+	const createdAt = session?.creationDate;
+	if (initial?.kind !== 0 || !session || session.sessionId !== expectedId || (session.version !== 2 && session.version !== 3)
+		|| !isTimestamp(createdAt) || !Array.isArray(session.requests)) {
+		throw new Error('Copilot session cannot be verified');
+	}
 	const messages: NativeIdeMessage[] = [];
-	for (const item of requests) {
-		const request = object(item);
-		const timestampMs = request?.timestamp;
-		const id = request?.requestId;
-		if (!request || typeof id !== 'string' || !id || id.length > 128 || typeof timestampMs !== 'number'
-			|| !Number.isSafeInteger(timestampMs) || timestampMs <= sinceMs || request.isHidden || request.hiddenFromTranscript
-			|| request.requestHiddenFromTranscript || request.isSystemInitiated) { continue; }
+	for (const request of replayCopilotRequests(session.requests, lines)) {
+		const timestampMs = copilotRequestTimestamp(request, sinceMs);
+		const id = request.requestId;
+		if (timestampMs === undefined || typeof id !== 'string' || !id || id.length > 128) { continue; }
 		const prompt = typeof request.message === 'string' ? request.message : object(request.message)?.text;
 		if (typeof prompt === 'string' && prompt.trim()) {
 			messages.push({ id, role: 'prompt', text: prompt.slice(0, MAX_TEXT), timestampMs });
 		}
-		if (object(request.modelState)?.value !== COMPLETE || request.isCanceled) { continue; }
+		const completedAt = completedCopilotResponseTimestamp(request, timestampMs);
+		if (completedAt === undefined) { continue; }
 		const reply = Array.isArray(request.response) ? request.response.map(markdown).filter(Boolean).join('') : markdown(request.response);
 		if (reply.trim()) {
-			messages.push({ id, role: 'response', text: reply.slice(0, MAX_TEXT), timestampMs });
+			messages.push({ id, role: 'response', text: reply.slice(0, MAX_TEXT), timestampMs: completedAt });
 		}
 	}
 	return { createdAt, messages };

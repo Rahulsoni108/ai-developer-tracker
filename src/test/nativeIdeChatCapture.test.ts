@@ -8,6 +8,7 @@ import { RecordingController } from '../recording';
 import { NativeIdeChatCapture } from '../nativeIdeChatCapture';
 import { IDE_RETRY_LIMIT } from '../ideCaptureRetry';
 import { cursorChats, copilotChats, type NativeIdeChat } from '../nativeIdeChatSources';
+import { readCopilotMessages } from '../nativeCopilotSessionLog';
 import { validateEvent, type TrackerEvent } from '../eventSchema';
 
 const workspaceId = 'a'.repeat(64);
@@ -24,6 +25,24 @@ suite('Native IDE chat capture', () => {
 	let temporary: string;
 	setup(async () => { temporary = await mkdtemp(join(await realpath(tmpdir()), 'assessment-native-ide-')); });
 	teardown(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+	test('Copilot’s verified log excludes untimed turns and failed or cancelled completed-marked replies', () => {
+		const sessionId = randomUUID();
+		const request = (requestId: string, timestamp: number | undefined, fields = {}) => ({
+			requestId, timestamp, message: requestId, response: [{ value: 'visible answer' }],
+			modelState: { value: 1, completedAt: start + 20 }, ...fields
+		});
+		const entries = [line({ kind: 0, v: { sessionId, version: 3, creationDate: start - 100, requests: [
+			request('untimed', undefined), request('historical', start - 1),
+			request('failed', start + 1), request('cancelled', start + 2),
+			request('valid', start + 3)
+		] } }), line({ kind: 1, k: ['requests', 2, 'result'], v: { errorDetails: { message: 'Synthetic failure' } } }),
+		line({ kind: 1, k: ['requests', 3, 'result'], v: { errorDetails: { code: 'canceled' } } })];
+		assert.deepEqual(readCopilotMessages(entries.join(''), sessionId, start).messages.map(message => [message.id, message.role, message.timestampMs]), [
+			['failed', 'prompt', start + 1], ['cancelled', 'prompt', start + 2],
+			['valid', 'prompt', start + 3], ['valid', 'response', start + 20]
+		]);
+	});
 
 	test('a pending first read cannot block a new connection or replace it after Stop', async () => {
 		const recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, async () => true);
