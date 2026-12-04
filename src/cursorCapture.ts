@@ -3,6 +3,7 @@ import type { ActivityWriter } from './jsonlWriter';
 import { discoverCursorWorkspace, isCursorEnvironment, type CursorDiscoveryResult } from './cursorDiscovery';
 import { CursorSqliteReader, type CursorReadBatch } from './cursorSqliteReader';
 import { CursorEventParser } from './cursorEventParser';
+import { IDE_RETRY_LIMIT, isRetryableIdeReadError } from './ideCaptureRetry';
 import { PrivacyFilter } from './privacyFilter';
 
 export type CursorCaptureState =
@@ -15,6 +16,7 @@ export type CursorCaptureState =
 
 export interface CursorCaptureOptions {
 	workspacePath: string;
+	approvedWorkspaceId: () => string | undefined;
 	appName?: string;
 	pollIntervalMs?: number;
 	cursorUserDir?: string;
@@ -35,6 +37,7 @@ export class CursorCapture {
 	private state: CursorCaptureState = 'not_started';
 	private discovery?: CursorDiscoveryResult;
 	private startPromise?: Promise<boolean>;
+	private recordingId?: string;
 
 	constructor(
 		private readonly recording: RecordingController,
@@ -44,8 +47,8 @@ export class CursorCapture {
 		this.lifecycle = recording.addLifecycleListener({
 			prepare: async () => {},
 			started: (id) => { this.startPromise = this.onStarted(id); },
-			stopped: () => { void this.onStopped(); },
-			cancelled: () => { void this.onStopped(); }
+			stopped: id => { if (this.recordingId === id) { void this.onStopped(); } },
+			cancelled: id => { if (this.recordingId === id) { void this.onStopped(); } }
 		});
 	}
 
@@ -54,10 +57,8 @@ export class CursorCapture {
 	}
 
 	async waitForReady(): Promise<boolean> {
-		if (this.startPromise) {
-			return this.startPromise;
-		}
-		return this.state === 'ready';
+		const startup = this.startPromise;
+		return (!startup || await startup) && this.startPromise === startup && this.state === 'ready';
 	}
 
 	getDiscovery(): CursorDiscoveryResult | undefined {
@@ -73,9 +74,11 @@ export class CursorCapture {
 	}
 
 	async onStarted(recordingId: string): Promise<boolean> {
-		if (this.disposed || !this.recording.isRecording || this.recording.sessionId !== recordingId) {
+		const isCurrent = () => !this.disposed && this.recording.isRecording && this.recording.sessionId === recordingId;
+		if (!isCurrent()) {
 			return false;
 		}
+		this.recordingId = recordingId;
 
 		// Check if environment is Cursor
 		const appName = this.options.appName ?? (typeof process !== 'undefined' ? process.env.CURSOR_APP_NAME : undefined);
@@ -84,6 +87,13 @@ export class CursorCapture {
 			return false;
 		}
 
+		const workspaceId = this.options.approvedWorkspaceId();
+		if (!workspaceId) {
+			this.setState('unavailable');
+			this.options.onDiagnostic?.('workspace_not_approved');
+			return false;
+		}
+		const authorized = () => isCurrent() && this.options.approvedWorkspaceId() === workspaceId;
 		this.setState('initializing');
 
 		const discovery = await discoverCursorWorkspace(this.options.workspacePath, {
@@ -91,6 +101,7 @@ export class CursorCapture {
 			cursorUserDir: this.options.cursorUserDir,
 			requireCursorApp: this.options.appName !== undefined
 		});
+		if (!authorized()) { return false; }
 		this.discovery = discovery;
 
 		if (discovery.status !== 'ready' || !discovery.stateDbPath) {
@@ -99,46 +110,62 @@ export class CursorCapture {
 			return false;
 		}
 
-		// Create Parser
-		this.parser = new CursorEventParser(this.writer, {
-			recordingSessionId: recordingId,
-			workspaceId: discovery.workspaceId ?? 'cursor-workspace',
-			sourceSessionId: discovery.workspaceId,
-			privacyFilter: this.options.privacyFilter,
-			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)
-		});
-
-		// Create Reader
-		this.reader = new CursorSqliteReader({
+		let failures = 0;
+		const reader = new CursorSqliteReader({
 			stateDbPath: discovery.stateDbPath,
 			startTimestampMs: Date.now(),
 			pollIntervalMs: this.options.pollIntervalMs ?? 1000,
 			onDiagnostic: (diag, details) => {
-				if (diag === 'db_not_found' || diag === 'db_error') {
-					this.setState('interrupted');
+				if (this.reader === reader && authorized()) {
+					if (diag === 'poll_completed') { failures = 0; this.setState('ready'); }
+					if (diag === 'db_not_found' || diag === 'db_busy' || diag === 'db_error') {
+						this.setState('interrupted');
+						if (!isRetryableIdeReadError(details) || ++failures > IDE_RETRY_LIMIT) { reader.stopPolling(); }
+					}
 				}
 				this.options.onDiagnostic?.(diag, details);
 			}
 		});
 
-		// Start polling
-		this.reader.startPolling(async (batch: CursorReadBatch) => {
-			if (!this.parser || this.state !== 'ready') {
+		const first = await reader.readOnce();
+		if (!authorized() || !first.ok) {
+			reader.dispose();
+			if (isCurrent()) { this.setState('interrupted'); }
+			return false;
+		}
+		const parser = new CursorEventParser(this.writer, {
+			recordingSessionId: recordingId,
+			workspaceId,
+			sourceSessionId: discovery.workspaceId,
+			privacyFilter: this.options.privacyFilter,
+			onDiagnostic: (diag, details) => this.options.onDiagnostic?.(diag, details)
+		});
+		this.reader = reader;
+		this.parser = parser;
+
+		const processBatch = async (batch: CursorReadBatch) => {
+			if (!authorized() || this.reader !== reader || this.state !== 'ready') {
 				return;
 			}
 			for (const p of batch.prompts) {
-				await this.parser.handlePrompt(p);
+				await parser.handlePrompt(p);
 			}
 			for (const g of batch.generations) {
-				await this.parser.handleGeneration(g);
+				await parser.handleGeneration(g);
 			}
-		});
+		};
 
 		this.setState('ready');
+		await processBatch(first);
+		if (!authorized() || this.reader !== reader) { return false; }
+		reader.startPolling(processBatch, authorized);
 		return true;
 	}
 
 	async onStopped(): Promise<void> {
+		this.recordingId = undefined;
+		this.startPromise = undefined;
+		this.discovery = undefined;
 		this.reader?.dispose();
 		this.reader = undefined;
 		this.parser?.dispose();

@@ -17,7 +17,7 @@ import { ACTIVE_QUEUE_OWNERS, LocalEventQueueError, QUEUE_PROCESS_INSTANCE_ID,
 import type { DiagnosticDirectories } from './localDiagnosticFiles';
 import type { PrivacyReasonCode } from './privacyFilter';
 import { EvidenceEncryptionError, type EncryptionKeys, type EncryptionRequirements } from './evidenceEncryption';
-import { supplyEvidenceKeys, type EvidenceSecretStorage } from './evidenceKeyStorage';
+import { prepareEvidenceKeys, type EvidenceSecretStorage, type LegacyEvidenceKeySource } from './evidenceKeyStorage';
 
 export type QueueOperation = 'suspendDisclosureCapture' | 'confirmDisclosureConsent' | 'getAssessmentDisclosureConsents' | 'getDisclosureConsents' | 'setDisclosureConsent' | 'archiveAssessment' | 'getAssessmentArchiveIndex' | 'freezeFinalization' | 'getAssessmentUploadContext' | 'enqueueApproved' | 'getUploadPrivacyContext' | 'revokeEvidenceApprovals' | 'getEvidenceConsent' | 'setEvidenceConsent' | 'getSessionEvidenceStatus' | 'getRecordedEventSummary' | 'getUploadRetryState' | 'configureUpload' | 'claimUploadAttempt' | 'finishUploadAttempt' | 'prepareBatch' | 'markDelivered' | 'releaseBatch' | 'getDeliveryStatus' | 'enqueue' | 'getPending' | 'markAcknowledged' | 'getPendingCount' | 'getHealth' | 'beginSession' | 'finishSession' | 'getRecordingSessions' | 'recordPrivacyRejection' | 'getPrivacyHealth' | 'getLocalDataSummary' | 'acquireMaintenance' | 'releaseMaintenance' | 'deleteEvidence' | 'expireAcknowledged' | 'close';
 export interface LocalStorageSummary extends LocalDataSummary { legacyLogCount: number; diagnosticFileCount: number }
@@ -59,7 +59,11 @@ export class AsyncLocalEventQueue {
 		});
 	}
 
-	static async open(globalStorageUri: StorageUri, workspaceFolders: readonly { uri: StorageUri }[], options: Pick<QueueOptions, 'maxStorageBytes'> & { diagnosticDirectories?: DiagnosticDirectories } = {},
+	static async open(globalStorageUri: StorageUri, workspaceFolders: readonly { uri: StorageUri }[], options: Pick<QueueOptions, 'maxStorageBytes'> & {
+		diagnosticDirectories?: DiagnosticDirectories;
+		legacyKeySources?: readonly LegacyEvidenceKeySource[];
+		onLegacyKeyCleanupFailure?: () => void;
+	} = {},
 		secrets?: EvidenceSecretStorage): Promise<AsyncLocalEventQueue> {
 		let worker: Worker;
 		const ownerId = randomUUID();
@@ -74,6 +78,7 @@ export class AsyncLocalEventQueue {
 		} catch { ACTIVE_QUEUE_OWNERS.delete(ownerId); throw new LocalEventQueueError('Unable to open local event queue.', 'unavailable'); }
 		const queue = new AsyncLocalEventQueue(worker, ownerId);
 		try {
+			let finishKeyMigration: (() => Promise<number>) | undefined;
 			await new Promise<void>((resolve, reject) => {
 				let supplying = false;
 				const ready = (reply: QueueReply) => {
@@ -81,7 +86,8 @@ export class AsyncLocalEventQueue {
 					else if (reply.type === 'failed') { cleanup(); reject(new LocalEventQueueError('Unable to open local event queue.', reply.code)); }
 					else if (reply.type === 'keys_required' && !supplying) {
 						supplying = true;
-						void supplyEvidenceKeys(secrets, reply.requirements).then(keys => {
+						void prepareEvidenceKeys(secrets, reply.requirements, options.legacyKeySources).then(({ keys, finishMigration }) => {
+							finishKeyMigration = finishMigration;
 							try {
 								// Transfer ownership: sender buffers detach. No keys in workerData, RPC results or diagnostics.
 								worker.postMessage({ type: 'keys_supplied', keys, liveOwnerIds: [...ACTIVE_QUEUE_OWNERS] } satisfies KeySupplyReply, keys.keys.map(key => key.bytes));
@@ -96,10 +102,15 @@ export class AsyncLocalEventQueue {
 				const cleanup = () => { worker.off('message', ready); worker.off('error', failure); worker.off('exit', failure); };
 				worker.on('message', ready); worker.once('error', failure); worker.once('exit', failure);
 			});
+			// Startup verifies encrypted events and archives before any legacy key is promoted or removed.
+			if (await finishKeyMigration?.()) {
+				try { options.onLegacyKeyCleanupFailure?.(); } catch { /* Diagnostics cannot change queue authority. */ }
+			}
 			return queue;
 		} catch (error) {
 			await worker.terminate();
-			throw error instanceof LocalEventQueueError ? error : new LocalEventQueueError('Unable to open local event queue.', 'unavailable');
+			throw error instanceof LocalEventQueueError ? error : new LocalEventQueueError('Unable to open local event queue.',
+				error instanceof EvidenceEncryptionError ? error.code : 'unavailable');
 		}
 	}
 

@@ -1,16 +1,32 @@
 import { GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND } from '../assessmentDisclosureCommands';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
+import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
 
 suite('Assessment VS Code commands', () => {
 	test('registers assessment and archive commands and defaults to an unpaired non-recording state without a backend', async function () {
-		this.timeout(15000); const view = await vscode.commands.executeCommand<AssessmentView>(ASSESSMENT_STATUS_COMMAND);
-		assert.equal(view!.state, 'unpaired'); assert.equal(view!.uploadConsent, false);
+		this.timeout(15000);
+		const findStatusTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
+			tab.label === 'Assessment Status' && tab.input instanceof vscode.TabInputWebview);
+		let opened!: (tab: vscode.Tab) => void;
+		const tabOpened = new Promise<vscode.Tab>(resolve => { opened = resolve; });
+		const watch = vscode.window.tabGroups.onDidChangeTabs(() => {
+			const tab = findStatusTab(); if (tab) { opened(tab); }
+		});
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const view = await vscode.commands.executeCommand<AssessmentView>(ASSESSMENT_STATUS_COMMAND);
+			assert.equal(view!.state, 'unpaired'); assert.equal(view!.uploadConsent, false);
+			const statusTab = findStatusTab() ?? await Promise.race([tabOpened, new Promise<void>(resolve => { timeout = setTimeout(resolve, 4000); })]);
+			assert.ok(statusTab, 'expected the VS Code workbench to open the assessment status tab');
+		} finally {
+			clearTimeout(timeout); watch.dispose();
+			const tab = findStatusTab(); if (tab) { await vscode.window.tabGroups.close(tab); }
+		}
 		const commands = await vscode.commands.getCommands();
-		for (const command of [AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND, ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND]) { assert.ok(commands.includes(command)); }
+		for (const command of [AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND, ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, SET_UP_ASSESSMENT_COMMAND, PAIR_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND]) { assert.ok(commands.includes(command)); }
 	});
 	test('recording palette commands explicitly distinguish manual recording and stopping without submission', () => {
 		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker'); assert.ok(extension);
@@ -26,7 +42,7 @@ suite('Assessment VS Code commands', () => {
 	});
 	test('status distinguishes configured but unpaired Rails from missing configuration', () => {
 		const configured = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false });
-		assert.ok(configured.includes('Rails assessment API configured. Use Pair Assessment to connect.'));
+		assert.ok(configured.includes('Rails assessment API configured. Use Set Up Assessment to connect.'));
 		assert.equal(configured.includes('Configure assessment.apiOrigin'), false);
 		assert.equal(configured.includes('Rails assessment connected'), false);
 		assert.ok(formatAssessmentStatus({ state: 'unpaired', uploadConsent: false }).includes('Configure assessment.apiOrigin'));

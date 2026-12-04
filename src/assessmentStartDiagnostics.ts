@@ -1,17 +1,76 @@
-import type { AssessmentFailure } from './assessmentApiClient';
+import { constants } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
+import { AssessmentApiError, type AssessmentFailure } from './assessmentApiClient';
 import type { WorkspaceFolder } from 'vscode';
 import type { FileTracker } from './fileTracker';
 
 /** Fixed codes only. No IDs, tokens, folder names, paths, responses or evidence. */
-export type AssessmentStartStep = 'workflow_preflight' | 'requested' | 'manual_recording_active' | 'recording_start_pending' | 'credential_check' | 'server_status' | 'recording_consent'
+export type AssessmentStartStep = 'workflow_preflight' | 'provider_unavailable' | 'requested' | 'manual_recording_active' | 'recording_start_pending' | 'credential_check' | 'server_status' | 'recording_consent'
 	| 'recording_consent_declined' | 'request_cancelled' | 'maintenance_active' | 'storage_unavailable' | 'workspace_required'
 	| 'workspace_storage_overlap' | 'workspace_approval' | 'workspace_approved' | 'workspace_changed' | 'workspace_unavailable'
 	| 'workspace_not_approved' | 'local_storage' | 'diff_baseline' | 'assessment_authorization' | 'upload_consent'
 	| 'binding_write' | 'rails_start' | 'binding_validation' | 'evidence_consent' | 'recording_activation' | 'assessment_active';
 export interface AssessmentStartDiagnostic { step: AssessmentStartStep; status: 'running' | 'failed' | 'active'; reason?: AssessmentFailure }
+export class AssessmentStartBlocked extends AssessmentApiError {
+	constructor(readonly step: AssessmentStartStep, reason: AssessmentFailure = 'consent_required') { super(reason); }
+}
+
+export async function checkAssessmentWorkspace(folders: readonly WorkspaceFolder[] | undefined,
+	checkStorage: (folders: readonly WorkspaceFolder[]) => Promise<void>): Promise<readonly WorkspaceFolder[]> {
+	if (!folders?.length || folders.some(folder => folder.uri.scheme !== 'file')) { throw new AssessmentStartBlocked('workspace_required'); }
+	try {
+		await Promise.all(folders.map(async ({ uri }) => {
+			if (!(await stat(uri.fsPath)).isDirectory()) { throw new Error('Expected a workspace directory'); }
+			await access(uri.fsPath, constants.R_OK);
+		}));
+	} catch { throw new AssessmentStartBlocked('workspace_unavailable'); }
+	try { await checkStorage(folders); }
+	catch { throw new AssessmentStartBlocked('workspace_storage_overlap', 'storage'); }
+	return folders;
+}
+
+export const OPEN_ASSESSMENT_FOLDER = 'Open Folder';
+export const ASSESSMENT_START_APPROVAL = 'Agree & Start Assessment';
+export interface AssessmentStartRecovery {
+	message: string;
+	action: typeof OPEN_ASSESSMENT_FOLDER | 'Retry Connection' | 'Check Again' | 'Show Assessment Status';
+}
+
+export function assessmentStartRecovery(diagnostic: AssessmentStartDiagnostic): AssessmentStartRecovery {
+	switch (diagnostic.step) {
+		case 'workspace_required':
+		case 'workspace_storage_overlap':
+		case 'workspace_unavailable':
+		case 'workspace_not_approved':
+		case 'workspace_changed':
+			return { message: 'Open the readable local folder assigned for your assessment, then run Set Up Assessment again.', action: OPEN_ASSESSMENT_FOLDER };
+		case 'provider_unavailable':
+			return { message: 'This editor could not find a compatible AI provider for the assessment. Install or enable a provider supported by your organizer, then check again.', action: 'Check Again' };
+		case 'server_status':
+		case 'workflow_preflight':
+			if (diagnostic.reason === 'unavailable') {
+				return { message: diagnostic.step === 'server_status'
+					? 'Could not reach the assessment server. Check your connection and retry.'
+					: 'The assessment server could not confirm the required permissions policy. Check your connection and retry. Contact your organizer if this continues.', action: 'Retry Connection' };
+			}
+			break;
+	}
+	return { message: describeAssessmentStart(diagnostic), action: 'Show Assessment Status' };
+}
+
+/** The candidate sees local paths in the review. Diagnostic logs use only the fixed step codes. */
+export function formatAssessmentStartReview(folders: readonly WorkspaceFolder[], permissionNotice: string, deadline?: string): string {
+	return 'Connection verified with the assessment server.\n\nWorkspace ready. Check that this is the assigned project before starting.\n'
+		+ folders.map(folder => folder.uri.fsPath).join('\n') + '\n\n'
+		+ (deadline ? `The official deadline remains ${new Date(deadline).toLocaleString()}.\n\n`
+			: 'The official timer starts after you agree and the server authorizes the start.\n\n')
+		+ permissionNotice;
+}
+
 export function describeAssessmentStart(value: AssessmentStartDiagnostic): string {
 	const actions: Partial<Record<AssessmentStartStep, string>> = {
-		workflow_preflight: 'Workflow start requires the supported Rails consent capability, an approved processor policy and a supported installed AI CLI. Check the paired API version and Output diagnostics. No timer starts when preflight fails.',
+		workflow_preflight: 'Check the assessment connection and ask your organizer to confirm the required permissions policy.',
+		provider_unavailable: 'Install or enable a supported AI provider for this assessment, then run Set Up Assessment again.',
 		manual_recording_active: 'A separate manual recording is active. Run Stop Recording (Without Submitting), wait for local writes to drain, then run Start Assessment again. Existing evidence is retained and will not be attached to the assessment.',
 		recording_start_pending: 'Another local recording is still being prepared. Finish or cancel its dialog, or run Stop Recording (Without Submitting), then retry Start Assessment. No existing recording will be adopted.',
 		recording_consent_declined: 'Run Start Assessment again and approve recording only if you agree.',

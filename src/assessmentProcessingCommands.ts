@@ -2,6 +2,7 @@ import { isAssessmentProcessorPolicy, processorScope, type TrustedProcessor } fr
 import * as vscode from 'vscode';
 import { AssessmentApiError } from './assessmentApiClient';
 import type { AssessmentController } from './assessmentController';
+import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import type { DisclosureContext } from './assessmentDisclosureConsent';
 import type { DisclosureChoiceUI } from './assessmentDisclosureChoices';
 import { CATEGORY_CHOICES } from './assessmentDisclosureChoices';
@@ -29,7 +30,7 @@ export async function chooseProcessing(ui: DisclosureChoiceUI, processor: Truste
 	if (categories.some(c => c !== 'code_changes')) {
 		const eligible = scope.sources.filter(s => workspaceIds.includes(s.workspaceId));
 		if (!eligible.length) { throw new AssessmentApiError('consent_required'); }
-		const selected = await ui.select('Choose confirmed, content-approved AI sessions for processing', eligible.map((s, i) => ({ label: `${s.session.source === 'codex' ? 'Codex' : 'Claude Code'} session ${i + 1}`, value: s.session, picked: false })));
+		const selected = await ui.select('Choose confirmed, content-approved AI sessions for processing', eligible.map((s, i) => ({ label: `${DISCLOSURE_SOURCE_LABELS[s.session.source]} session ${i + 1}`, value: s.session, picked: false })));
 		if (!selected?.length) { return undefined; } sourceSessions = selected;
 	}
 	const configuration = processorScope(processor);

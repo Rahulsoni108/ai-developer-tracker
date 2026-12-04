@@ -2,10 +2,19 @@ import { AssessmentWorkflowConsent, type AssessmentWorkflowLifecycle } from './a
 import { RailsWorkflowConsentClient } from './railsWorkflowConsentClient';
 import { ManagedCodexCapture } from './managedCodexCapture';
 import { NativeCodexCapture } from './nativeCodexCapture';
+import { NativeIdeChatCapture } from './nativeIdeChatCapture';
+import { copilotChats, cursorChats, type NativeIdeChat } from './nativeIdeChatSources';
+import type { NativeIdeProvider } from './assessmentNativeSession';
+import { isCursorEnvironment } from './cursorDiscovery';
+import { discoverCopilotWorkspace, isCopilotHost } from './copilotDiscovery';
+import { isRetryableIdeReadError, retryIdeDiscovery } from './ideCaptureRetry';
+import { resolveNativeIdeWorkspace, verifyNativeIdeStorage } from './nativeIdeWorkspace';
+import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { AssessmentAiCaptureHealth, AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, describeNativeChatBlocker, describeAiCaptureHealth, stopAssessmentCaptureForWorkspaceChange } from './assessmentAiCaptureHealth';
+import { AssessmentAiCaptureHealth, AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, describeAiCaptureHealth, stopAssessmentCaptureForWorkspaceChange } from './assessmentAiCaptureHealth';
+import { assessmentAiChoices, CONNECT_AI_CHAT_ACTION, LAUNCH_ASSESSMENT_AI_SESSION, suggestAssessmentChat, type TrackedAiProvider } from './assessmentAiSetup';
 import { RailsProcessorPolicyClient } from './processorPolicy';
 import { startRecordingCommand, stopRecordingCommand, type RecordingStartChoice } from './recordingCommands';
 import { DisclosureCaptureMonitor } from './disclosureCaptureMonitor';
@@ -15,19 +24,18 @@ import { AssessmentProcessingConsent } from './assessmentProcessingConsent';
 import { RailsProcessingConsentClient } from './railsProcessingConsentClient';
 import { AssessmentDisclosureConsent } from './assessmentDisclosureConsent';
 import { RailsDisclosureConsentClient } from './railsDisclosureConsentClient';
-import { approveRecordingWorkspaces, describeAssessmentStart, type AssessmentStartStep } from './assessmentStartDiagnostics';
+import { approveRecordingWorkspaces, ASSESSMENT_START_APPROVAL, AssessmentStartBlocked, checkAssessmentWorkspace,
+	describeAssessmentStart, formatAssessmentStartReview, OPEN_ASSESSMENT_FOLDER, type AssessmentStartStep } from './assessmentStartDiagnostics';
 import { AssessmentEvidenceConsent } from './assessmentEvidenceConsent';
 import { RailsAssessmentApiClient } from './railsAssessmentApiClient';
 import { AssessmentEventDelivery } from './assessmentEventDelivery';
 import { PRIVACY_EVENT_TYPES } from './privacyFilter';
 import { ClaudeEventParser } from './claudeEventParser';
 import { ClaudeCapture } from './claudeCapture';
-import { ClaudeCaptureUi, START_CLAUDE_CAPTURE_COMMAND, REVOKE_CLAUDE_CAPTURE_COMMAND } from './claudeCaptureUi';
-import { CursorCapture } from './cursorCapture';
-import { CopilotCapture } from './copilotCapture';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { ClaudeCaptureUi, findClaudeCaptureNode, START_CLAUDE_CAPTURE_COMMAND, REVOKE_CLAUDE_CAPTURE_COMMAND } from './claudeCaptureUi';
+import { existsSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { RECORDED_EVENT_SUMMARY_COMMAND, RECORDED_EVENT_SUMMARY_TITLE, showRecordedEventSummary } from './recordedEventSummary';
 import { EventUploader } from './eventUploader';
 import { EventBatchManager } from './eventBatchManager';
@@ -46,7 +54,7 @@ import { createHash } from 'node:crypto';
 import { CodexJsonlReader } from './codexJsonlReader';
 import { CodexEventParser } from './codexEventParser';
 import { ActivityCorrelator } from './activityCorrelator';
-import { type EvidenceSecretStorage } from './evidenceKeyStorage';
+import { EVIDENCE_KEY_SECRET, legacyEvidenceKeyFile } from './evidenceKeyStorage';
 import { DEFAULT_QUEUE_STORAGE_BYTES, LocalEventQueue, safeQueueError, type QueueFailureCode, type QueueHealth } from './localEventQueue';
 import { AsyncLocalEventQueue } from './asyncLocalEventQueue';
 import { EventPersistence, EventPersistenceError, type PersistenceDiagnostic } from './eventPersistence';
@@ -56,11 +64,13 @@ import { AssessmentController } from './assessmentController';
 import { AssessmentApiError, MockAssessmentApiClient, UnavailableAssessmentApiClient } from './assessmentApiClient';
 import { AssessmentConnectionStore } from './assessmentStorage';
 import { formatAssessmentStatus, registerAssessmentCommands } from './assessmentCommands';
+import { registerAssessmentSetupLink } from './assessmentSetupLink';
 import { formatAssessmentStatusBar } from './assessmentSubmissionProgress';
 
 let activeWorkflow: AssessmentWorkflowConsent | undefined;
 let activeManagedCodex: ManagedCodexCapture | undefined;
 let activeNativeCodex: NativeCodexCapture | undefined;
+let activeNativeIde: NativeIdeChatCapture | undefined;
 let activeAssessmentDiscovery: AssessmentNativeDiscovery | undefined;
 let activeAssessment: AssessmentController | undefined;
 let activeRailsApi: RailsAssessmentApiClient | undefined;
@@ -85,6 +95,26 @@ export async function activate(context: vscode.ExtensionContext) {
 		&& !context.globalStorageUri.authority && vscode.env.uiKind === vscode.UIKind.Desktop && !vscode.env.remoteName
 		? vscode.Uri.file(context.globalStorageUri.fsPath) : context.globalStorageUri;
 	const storageDirectory = context.storageUri?.scheme === 'file' ? context.storageUri : context.globalStorageUri;
+	const profileStore = queueStorageUri.scheme === 'file' ? dirname(queueStorageUri.fsPath) : undefined;
+	const getNativeWorkspace = (folders = vscode.workspace.workspaceFolders) =>
+		resolveNativeIdeWorkspace(context.storageUri, vscode.workspace.workspaceFile, folders);
+	const nativeIdeProviders = (): NativeIdeProvider[] => {
+		if (vscode.env.uiKind !== vscode.UIKind.Desktop || vscode.env.remoteName || !getNativeWorkspace()) { return []; }
+		if (isCursorEnvironment(vscode.env.appName)) { return profileStore && basename(profileStore) === 'globalStorage' ? ['cursor'] : []; }
+		return isCopilotHost(vscode.env.appName) ? ['copilot'] : [];
+	};
+	const availableTrackedProviders = async (): Promise<TrackedAiProvider[]> => {
+		const results = await Promise.allSettled([
+			promisify(execFile)('codex', ['--help'], { timeout: 5000, maxBuffer: 65536 }),
+			promisify(execFile)('claude', ['--help'], { timeout: 5000, maxBuffer: 65536 }),
+			findClaudeCaptureNode()
+		]);
+		const available: TrackedAiProvider[] = [];
+		if (results[0].status === 'fulfilled' && results[0].value.stdout.includes('--no-daemon') && results[0].value.stdout.includes('--cd')) { available.push('codex'); }
+		if (results[1].status === 'fulfilled' && results[1].value.stdout.includes('--plugin-dir') && results[1].value.stdout.includes('--session-id')
+			&& results[2].status === 'fulfilled' && results[2].value) { available.push('claude'); }
+		return available;
+	};
 	const diagnosticsDirectory = vscode.Uri.joinPath(queueStorageUri, 'diagnostics');
 	const undefinedPublisherDir = join(dirname(queueStorageUri.fsPath), 'undefined_publisher.ai-developer-tracker');
 	const legacyDirectories = [...new Set([
@@ -98,49 +128,36 @@ export async function activate(context: vscode.ExtensionContext) {
 	const validLimit = Number.isSafeInteger(configuredMiB) && configuredMiB >= 1 && configuredMiB <= 10240;
 	if (!validLimit) { output.appendLine('Invalid queue storage limit. Using the default 100 MB limit.'); }
 
-	const evidenceSecrets: EvidenceSecretStorage = {
-		async get(key: string): Promise<string | undefined> {
-			let val: string | undefined;
-			try { val = await context.secrets.get(key); } catch {}
-			if (val) { return val; }
-			try { val = context.globalState.get<string>(key); } catch {}
-			if (val) { return val; }
-			const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-			try { if (existsSync(keyFile)) { return readFileSync(keyFile, 'utf8'); } } catch {}
-			const legacyKeyFile = join(undefinedPublisherDir, 'evidence-keyring.json');
-			try { if (existsSync(legacyKeyFile)) { return readFileSync(legacyKeyFile, 'utf8'); } } catch {}
-			const serverKeyFile = join(homedir(), '.vscode-server', 'data', 'evidence-keyring.json');
-			try { if (existsSync(serverKeyFile)) { return readFileSync(serverKeyFile, 'utf8'); } } catch {}
-			return undefined;
-		},
-		async store(key: string, value: string): Promise<void> {
-			try { await context.secrets.store(key, value); } catch {}
-			try { await context.globalState.update(key, value); } catch {}
-			try {
-				mkdirSync(queueStorageUri.fsPath, { recursive: true, mode: 0o700 });
-				writeFileSync(join(queueStorageUri.fsPath, 'evidence-keyring.json'), value, { mode: 0o600, encoding: 'utf8' });
-			} catch {}
-			const serverDir = join(homedir(), '.vscode-server', 'data');
-			try {
-				if (existsSync(serverDir)) {
-					writeFileSync(join(serverDir, 'evidence-keyring.json'), value, { mode: 0o600, encoding: 'utf8' });
+	const legacyKeySources = [
+		{
+			read: async () => context.globalState.get<unknown>(EVIDENCE_KEY_SECRET),
+			removeIfUnchanged: async (value: string) => {
+				if (context.globalState.get<unknown>(EVIDENCE_KEY_SECRET) === value) {
+					await context.globalState.update(EVIDENCE_KEY_SECRET, undefined);
 				}
-			} catch {}
-		}
+			}
+		},
+		legacyEvidenceKeyFile(join(queueStorageUri.fsPath, 'evidence-keyring.json'), true),
+		// These older locations can be shared by other profiles or extension IDs.
+		legacyEvidenceKeyFile(join(undefinedPublisherDir, 'evidence-keyring.json'), false),
+		legacyEvidenceKeyFile(join(homedir(), '.vscode-server', 'data', 'evidence-keyring.json'), false)
+	];
+	const queueOptions = {
+		maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
+		diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath },
+		legacyKeySources,
+		onLegacyKeyCleanupFailure: () => output.appendLine('Some legacy evidence key copies could not be safely removed. The current queue uses SecretStorage.')
 	};
 
 	let queue: AsyncLocalEventQueue | undefined;
 	let startupFailure: QueueFailureCode | undefined;
 	try {
-		queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], {
-			maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
-			diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath }
-		}, evidenceSecrets);
+		queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], queueOptions, context.secrets);
 	} catch (error) {
 		startupFailure = safeQueueError(error).code;
 	}
 
-	if (!queue && (startupFailure === 'key_missing' || startupFailure === 'key_invalid' || startupFailure === 'authentication_failed' || startupFailure === 'corrupt')) {
+	if (!queue && startupFailure === 'corrupt') {
 		output.appendLine(`Local event queue startup failed (${startupFailure}). Quarantining unopenable storage and reinitializing fresh queue...`);
 		const dbPath = join(queueStorageUri.fsPath, 'event-queue.v1.sqlite');
 		const backupSuffix = `.corrupt.${Date.now()}`;
@@ -153,16 +170,9 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 				}
 			}
-			const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-			if (existsSync(keyFile)) {
-				try { renameSync(keyFile, keyFile + backupSuffix); } catch {}
-			}
-			queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], {
-				maxStorageBytes: validLimit ? configuredMiB * 1024 * 1024 : DEFAULT_QUEUE_STORAGE_BYTES,
-				diagnosticDirectories: { legacy: legacyDirectories, diagnostics: diagnosticsDirectory.fsPath }
-			}, evidenceSecrets);
+			queue = await AsyncLocalEventQueue.open(queueStorageUri, vscode.workspace.workspaceFolders ?? [], queueOptions, context.secrets);
 			startupFailure = undefined;
-			output.appendLine('Local event queue re-initialized successfully with fresh encryption keys.');
+			output.appendLine('Local event queue re-initialized with verified secure storage.');
 			void vscode.window.showInformationMessage('AI Developer Tracker local event queue was re-initialized after recovering from unreadable evidence storage.');
 		} catch (retryError) {
 			startupFailure = safeQueueError(retryError).code;
@@ -182,30 +192,40 @@ export async function activate(context: vscode.ExtensionContext) {
 	const traceRecordingStart = (step: AssessmentStartStep) => {
 		output.appendLine('Recording start prerequisite: ' + step); activeAssessment?.reportStartPrerequisite(step);
 	};
+	const validateAssessmentWorkspace = async () => {
+		const folders = await checkAssessmentWorkspace(vscode.workspace.workspaceFolders,
+			selected => LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, selected));
+		if (activeLocalData?.busy) { throw new AssessmentStartBlocked('maintenance_active', 'storage'); }
+		if (queueDegraded) { throw new AssessmentStartBlocked('storage_unavailable', 'storage'); }
+		return folders;
+	};
 	const recording: RecordingController = new RecordingController(statusBar, async (isCurrentRequest): Promise<boolean> => {
-		if (activeLocalData?.busy) {
+		const assessmentStart = activeAssessment?.workflowStartPending;
+		if (!assessmentStart && activeLocalData?.busy) {
 			traceRecordingStart('maintenance_active');
 			void vscode.window.showWarningMessage('Local data maintenance is in progress. Retry Start Recording afterward.'); return false;
 		}
-		if (queueDegraded) {
+		if (!assessmentStart && queueDegraded) {
 			traceRecordingStart('storage_unavailable');
 			void vscode.window.showErrorMessage('AI Developer Tracker cannot record because its local event queue is unavailable. Resolve the storage problem and reload the extension.');
 			return false;
 		}
-		const folders = vscode.workspace.workspaceFolders;
+		const folders = assessmentStart ? await validateAssessmentWorkspace() : vscode.workspace.workspaceFolders;
 		if (!folders?.length) {
 			traceRecordingStart('workspace_required');
 			await vscode.window.showWarningMessage('Open a workspace folder before starting recording.');
 			return false;
 		}
-		try { await LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, folders); }
-		catch {
-			traceRecordingStart('workspace_storage_overlap');
-			void vscode.window.showErrorMessage('AI Developer Tracker cannot record a workspace containing its local event queue. Open another workspace.');
-			return false;
+		if (!assessmentStart) {
+			try { await LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, folders); }
+			catch {
+				traceRecordingStart('workspace_storage_overlap');
+				void vscode.window.showErrorMessage('AI Developer Tracker cannot record a workspace containing its local event queue. Open another workspace.');
+				return false;
+			}
 		}
 		traceRecordingStart('recording_consent');
-		const consent = activeAssessment?.workflowStartPending ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
+		const consent = assessmentStart ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
 			'Start recording file activity in all workspace folders?',
 			{ modal: true, detail: `Folders: ${folders.map(folder => folder.name).join(', ')}\n\nFile activity metadata, initial code baselines, and incremental source-code diffs are saved locally in encrypted SQLite after privacy filtering. Captured code is sensitive. JSONL diagnostics contain safe metadata only. Sensitive/generated paths and configured size limits are excluded. Recording consent does not authorize uploads. Transmitting sanitized evidence requires separate endpoint-scoped upload consent.\n\nWhen enabled, local Codex session metadata is discovered only during recording. Associations require separate confirmation. Conversation and tool content is captured only after a separate explicit consent dialog.` },
 			'Start Recording'
@@ -272,55 +292,142 @@ export async function activate(context: vscode.ExtensionContext) {
 	activePersistence = writer;
 	const aiCaptureStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
 	aiCaptureStatus.name = 'Assessment AI capture'; aiCaptureStatus.command = AI_CAPTURE_STATUS_COMMAND;
+	const assessmentStatusChanged = new vscode.EventEmitter<void>();
+	let connectingAssessmentChat = false;
 	const captureHealth = new AssessmentAiCaptureHealth(recording, id => activeAssessment ? (activeAssessment.view.state === 'unpaired' || activeAssessment.isAssociatedSession(id)) : true,
 		view => {
-			aiCaptureStatus.text = `AI capture: ${view.state.replace(/_/g, ' ')} | ${view.prompts} prompts / ${view.responses} responses`;
+			const state = view.state === 'ready' && view.readers.some(reader => reader.state === 'interrupted')
+				? 'ready (some readers interrupted)' : view.state.replace(/_/g, ' ');
+			const canConnect = activeAssessment?.mode === 'rails' && (view.state === 'not_connected' || view.state === 'interrupted');
+			aiCaptureStatus.command = canConnect ? CONNECT_AI_CHAT_COMMAND : AI_CAPTURE_STATUS_COMMAND;
+			aiCaptureStatus.text = view.state === 'not_connected' && canConnect ? `$(comment-discussion) ${CONNECT_AI_CHAT_ACTION}`
+				: `AI capture: ${state} | ${view.prompts} prompts / ${view.responses} responses`;
 			aiCaptureStatus.tooltip = describeAiCaptureHealth(view);
 			if (view.state === 'stopped' || activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) { aiCaptureStatus.show(); } else { aiCaptureStatus.hide(); }
+			assessmentStatusChanged.fire();
 		}, () => { void vscode.window.showWarningMessage('No AI prompt or response events have been captured in this assessment recording. Use Show Assessment AI Capture Status or Connect Current AI Chat to check availability. Successful provider replies and assessment submission do not prove AI capture.'); });
-	context.subscriptions.push(aiCaptureStatus, captureHealth,
-		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => { const view = captureHealth.view; void vscode.window.showInformationMessage(describeAiCaptureHealth(view)); return view; }),
+	const confirmNativeCodex = async (detail: string): Promise<boolean> => {
+		const action = 'Confirm & Connect This Session';
+		return await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, action) === action;
+	};
+	context.subscriptions.push(aiCaptureStatus, captureHealth, assessmentStatusChanged,
+		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
+			const view = captureHealth.view;
+			const id = recording.sessionId;
+			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id)) {
+				void vscode.window.showInformationMessage(describeAiCaptureHealth(view), CONNECT_AI_CHAT_ACTION).then(selected => {
+					if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id) { void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); }
+				});
+			} else { void vscode.window.showInformationMessage(describeAiCaptureHealth(view)); }
+			return view;
+		}),
 		vscode.commands.registerCommand(CONNECT_AI_CHAT_COMMAND, async () => {
 			const id = recording.sessionId;
 			if (!recording.isRecording || !id || !activeAssessment?.isAssociatedSession(id)) { void vscode.window.showInformationMessage('Start the paired assessment before connecting an AI session.'); return; }
+			const workflow = activeWorkflow;
+			if (!workflow) { void vscode.window.showInformationMessage('There are no supported AI chat connections for this recording. You can continue your assessment.'); return; }
+			if (connectingAssessmentChat) { return; }
+			connectingAssessmentChat = true;
 			try {
-				const provider = await vscode.window.showQuickPick(['Codex', 'Claude Code'], { title: 'Connect an existing assessment AI chat' });
-				if (!provider) { return; }
-				if (provider === 'Claude Code') { void vscode.window.showInformationMessage('Native Claude Code connection is unavailable: this adapter verifies only its per-launch authenticated hooks. Existing chats are not scanned or imported. The optional tracked Claude launch remains available.'); return; }
-				if (!activeNativeCodex || !await activeWorkflow?.supportsNative()) {
-					void vscode.window.showWarningMessage(describeNativeChatBlocker(activeWorkflow?.permits(id, 'codex') ?? false)); return;
+				const choices = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Checking assessment AI chat options' },
+					() => assessmentAiChoices(['codex', ...nativeIdeProviders()], provider => workflow.supportsNative(provider),
+						async () => (await availableTrackedProviders()).filter(provider => workflow.permits(id, provider))));
+				if (recording.sessionId !== id) { return; }
+				if (!choices.length) {
+					void vscode.window.showInformationMessage('There are no compatible AI chat options for this editor and assessment. Check provider setup with your organizer or continue your assessment.');
+					return;
 				}
+				const candidate = await vscode.window.showQuickPick(choices, { title: 'Connect AI Chat (optional)', placeHolder: 'Choose a saved chat or start a new tracked session' });
+				if (!candidate || recording.sessionId !== id) { return; }
+				if (!workflow.permits(id, candidate.provider)) {
+					void vscode.window.showInformationMessage('AI capture permission changed. Check Assessment Status or continue without connecting a chat.');
+					return;
+				}
+				if (candidate.mode === 'launch') {
+					await vscode.commands.executeCommand(LAUNCH_ASSESSMENT_AI_SESSION, candidate.provider);
+					return;
+				}
+				const nativeProvider = candidate.provider;
+				if (nativeProvider !== 'codex') {
+					const provider = DISCLOSURE_SOURCE_LABELS[nativeProvider];
+					if (!activeNativeIde) { return; }
+					const scope = nativeRecordingWorkspace?.recordingId === id ? nativeRecordingWorkspace.scope : undefined;
+					if (!scope) { return; }
+					const current = () => recording.sessionId === id && activeWorkflow?.permits(id, nativeProvider) === true
+						&& scope.key === getNativeWorkspace()?.key
+						&& scope.key === getNativeWorkspace(tracker.getApprovedFolders())?.key;
+					if (!current()) { return; }
+					const folder = scope.folders.length === 1 ? scope.folders[0] : (await vscode.window.showQuickPick(
+						scope.folders.map(folder => ({ label: folder.name, description: folder.uri.fsPath, folder })),
+						{ title: 'Which approved folder does this chat belong to?' }))?.folder;
+					if (!folder || !current()) { return; }
+					const workspaceId = createHash('sha256').update(folder.uri.toString()).digest('hex');
+					const findChats = async (): Promise<NativeIdeChat[] | undefined> => {
+						try {
+							if (nativeProvider === 'cursor') {
+								const status = await verifyNativeIdeStorage(scope.store, scope.target);
+								if (!current() || status !== 'ready') { return undefined; }
+								return await cursorChats(join(profileStore!, 'state.vscdb'), basename(scope.store), workspaceId);
+							}
+							const store = await discoverCopilotWorkspace(scope.target, { appName: vscode.env.appName, workspaceStorageDir: scope.store });
+							if (!current()) { return undefined; }
+							if (store.status === 'chat_sessions_missing') { return []; }
+							return store.status === 'ready' ? await copilotChats(store.chatSessionsDir, workspaceId) : undefined;
+						} catch (error) { return isRetryableIdeReadError(error) ? [] : undefined; }
+					};
+					const chats = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Looking for saved ${provider} chats` },
+						() => retryIdeDiscovery(findChats, result => result?.length === 0, current));
+					if (!current()) { return; }
+					if (!chats) {
+						void vscode.window.showWarningMessage(
+							`Could not verify the ${provider} chat store for this window. Reopen the assessment workspace and try again.`);
+						return;
+					}
+					if (!chats.length) {
+						void vscode.window.showInformationMessage(`Open your ${provider} assessment chat in this workspace. After it saves, select Connect AI Chat again.`);
+						return;
+					}
+					const suggested = suggestAssessmentChat(chats, recording.startedAt, chat => chat.identity.createdAt);
+					const chosen = suggested ?? (await vscode.window.showQuickPick(chats.map(chat => ({
+						label: `${provider} chat …${chat.identity.sourceSessionId.slice(-8)}`,
+						description: `Last active ${new Date(chat.updatedAt).toLocaleString()}`,
+						detail: `Started ${new Date(chat.identity.createdAt).toLocaleString()}`,
+						chat
+					})), { title: `Select your exact ${provider} assessment chat`, placeHolder: 'Use the session ID and last activity time to identify your chat' }))?.chat;
+					if (chosen && current()) {
+						await activeNativeIde.connect(id, chosen, async detail => {
+							const scopeDetail = scope.folders.length > 1 ? `Assessment folder for this chat is ${folder.name} (${folder.uri.fsPath}).\n\n` : '';
+							return current() && await vscode.window.showWarningMessage(
+								`Authorize this exact ${provider} assessment chat?`, { modal: true, detail: scopeDetail + detail },
+								'Connect & Allow') === 'Connect & Allow' && current();
+						});
+					}
+					return;
+				}
+				if (!activeNativeCodex) { return; }
 				const configured = vscode.workspace.getConfiguration('ai-developer-tracker.codex').inspect<string>('sessionsDirectory')?.globalValue;
 				const directory = codexSessionsDirectory(configured);
 				const candidates = activeDiscovery?.getConfirmationCandidates() ?? [];
-				let filePath: string | undefined;
-				if (candidates.length > 0) {
-					interface SessionPickOption extends vscode.QuickPickItem { filePath?: string; isBrowse?: boolean; }
-					const items: SessionPickOption[] = candidates.map(c => {
-						const resolved = activeDiscovery?.resolveCandidatePath(c.sourceFileId);
-						const suffix = c.sourceSessionId ? c.sourceSessionId.slice(-8) : 'unknown';
-						const time = c.createdAt ? new Date(c.createdAt).toUTCString().replace(' GMT', ' UTC') : '';
-						return {
-							label: `$(comment-discussion) Codex session …${suffix}`,
-							description: time ? `Started ${time}` : undefined,
-							detail: `Workspace: ${c.workspaceRelativeCwd ? `…/${c.workspaceRelativeCwd}` : 'workspace root'}`,
-							filePath: resolved
-						};
-					});
+				const suggested = suggestAssessmentChat(candidates, recording.startedAt,
+					chat => chat.status === 'eligible' && chat.workspaceId && chat.sourceSessionId ? chat.createdAt : undefined);
+				let filePath = suggested && activeDiscovery?.resolveCandidatePath(suggested.sourceFileId);
+				const items: (vscode.QuickPickItem & { resolvedPath?: string })[] = activeAssessmentDiscovery?.buildPickItems(candidates, directory, candidates.length) ?? [];
+				if (!filePath && items.length > 0) {
 					items.push({
-						label: '$(folder) Browse filesystem...',
+						label: '$(folder) Browse Session File',
 						description: 'Select JSONL session file manually',
-						detail: 'Use only for advanced troubleshooting if your active chat was not automatically detected.',
-						isBrowse: true
 					});
 					const picked = await vscode.window.showQuickPick(items, {
 						title: 'Select verified Codex assessment chat',
 						placeHolder: 'Choose a detected session or browse manually'
 					});
 					if (!picked || recording.sessionId !== id) { return; }
-					if (picked.filePath) {
-						filePath = picked.filePath;
-					}
+					filePath = picked.resolvedPath;
+				} else if (!filePath) {
+					const browse = 'Browse Session File';
+					const action = await vscode.window.showInformationMessage(
+						'Open a dedicated Codex chat in this workspace. Send a short setup message if the chat has not saved yet, then select Connect AI Chat again.', browse);
+					if (action !== browse || recording.sessionId !== id) { return; }
 				}
 				if (!filePath) {
 					const selected = await vscode.window.showOpenDialog({ defaultUri: vscode.Uri.file(directory), canSelectFiles: true, canSelectFolders: false, canSelectMany: false,
@@ -329,16 +436,24 @@ export async function activate(context: vscode.ExtensionContext) {
 					filePath = selected[0].fsPath;
 				}
 				await activeNativeCodex.connect(filePath, directory, tracker.getApprovedFolders().map(folder => ({ path: folder.uri.fsPath,
-					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), async detail =>
-					await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, 'Confirm & Connect This Session') === 'Confirm & Connect This Session');
-			} catch { void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace. No unrelated conversation content was imported.'); }
+					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), confirmNativeCodex);
+			} catch {
+				if (recording.sessionId === id) {
+					void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace.');
+				}
+			} finally { connectingAssessmentChat = false; }
 		}));
 	const captureHealthPoll = setInterval(() => {
 		const id = recording.sessionId; if (!id || !activeAssessment?.isAssociatedSession(id)) { return; }
-		const before = captureHealth.view.state;
+		const previouslyInterrupted = new Set(captureHealth.view.readers.filter(reader => reader.state === 'interrupted').map(reader => reader.provider));
 		captureHealth.reconcile('codex', activeWorkflow?.permits(id, 'codex') ? [...activeManagedCodex?.getApprovals(id) ?? [], ...activeNativeCodex?.getApprovals(id) ?? []].map(s => s.sourceSessionId) : []);
-		captureHealth.reconcile('claude', activeWorkflow?.permits(id, 'claude') ? (activeClaudeParser?.getApprovals(id) ?? []).filter(s => activeClaudeParser?.canCapture(s.sourceSessionId)).map(s => s.sourceSessionId) : []);
-		if (before !== 'interrupted' && captureHealth.view.state === 'interrupted') { void vscode.window.showWarningMessage('AI capture interrupted: the approved reader or current source scope is no longer available. Check Show Assessment AI Capture Status before continuing.'); }
+		captureHealth.reconcileObserved('claude', activeWorkflow?.permits(id, 'claude') ? (activeClaudeParser?.getApprovals(id) ?? []).filter(s => activeClaudeParser?.canCapture(s.sourceSessionId)).map(s => s.sourceSessionId) : []);
+		const newlyInterrupted = captureHealth.view.readers
+			.filter(reader => reader.state === 'interrupted' && !previouslyInterrupted.has(reader.provider))
+			.map(reader => DISCLOSURE_SOURCE_LABELS[reader.provider]);
+		if (newlyInterrupted.length) {
+			void vscode.window.showWarningMessage(`AI capture interrupted for ${newlyInterrupted.join(', ')}. Open Show Assessment AI Capture Status to see which readers are ready.`);
+		}
 	}, 2000);
 	captureHealthPoll.unref?.();
 	context.subscriptions.push({ dispose: () => clearInterval(captureHealthPoll) }, vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -362,6 +477,10 @@ export async function activate(context: vscode.ExtensionContext) {
 				&& entry.status === 'confirmed' && entry.reason === 'user_confirmed' && entry.sourceSessionId && entry.workspaceId)
 				.map(entry => ({ sourceSessionId: entry.sourceSessionId!, workspaceId: entry.workspaceId! }))],
 			codexContentConsent: (activeManagedCodex?.getApprovals(sessionId).length ?? 0) > 0 || (activeNativeCodex?.getApprovals(sessionId).length ?? 0) > 0 || (privacyParser?.hasAdmittedContentConsent(sessionId) ?? false),
+			confirmedCursorSessions: activeNativeIde?.getApprovals(sessionId, 'cursor') ?? [],
+			cursorContentConsent: !!activeNativeIde?.getApprovals(sessionId, 'cursor').length,
+			confirmedCopilotSessions: activeNativeIde?.getApprovals(sessionId, 'copilot') ?? [],
+			copilotContentConsent: !!activeNativeIde?.getApprovals(sessionId, 'copilot').length,
 			confirmedClaudeSessions: activeClaudeParser?.getApprovals(sessionId) ?? [],
 			claudeContentConsent: (activeClaudeParser?.getApprovals(sessionId).length ?? 0) > 0,
 			resolveToolPath: (path, workspaceId) => {
@@ -395,6 +514,19 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	} else { queueStatus.text = 'Queue unavailable'; queueStatus.show(); }
 	const tracker = new FileTracker(recording, writer, storageDirectory, reportError);
+	let nativeRecordingWorkspace: { recordingId: string; scope: NonNullable<ReturnType<typeof getNativeWorkspace>> } | undefined;
+	const clearNativeWorkspace = (id: string) => {
+		if (nativeRecordingWorkspace?.recordingId === id) { nativeRecordingWorkspace = undefined; }
+	};
+	context.subscriptions.push(recording.addLifecycleListener({
+		prepare: async () => {},
+		started: recordingId => {
+			const scope = getNativeWorkspace(tracker.getApprovedFolders());
+			nativeRecordingWorkspace = scope && scope.key === getNativeWorkspace()?.key ? { recordingId, scope } : undefined;
+		},
+		stopped: clearNativeWorkspace,
+		cancelled: clearNativeWorkspace
+	}));
 	const correlator = new ActivityCorrelator(recording, writer, {
 		approvedWorkspaces: () => tracker.getApprovedFolders().map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
 		isExcludedPath,
@@ -447,7 +579,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			onCandidatesChanged: candidates => {
 				output.appendLine(`Codex session candidates updated: ${candidates.length} candidate(s).`);
 				if (activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) {
-					activeAssessmentDiscovery?.notify(candidates);
+					if (!connectingAssessmentChat) { activeAssessmentDiscovery?.notify(candidates); }
 				} else {
 					ui?.notify(candidates);
 				}
@@ -534,52 +666,17 @@ export async function activate(context: vscode.ExtensionContext) {
 		output.appendLine(messages[reason]); void vscode.window.showWarningMessage(messages[reason]);
 	}, undefined, id => activeAssessment?.isAssociatedSession(id) ? activeWorkflow?.permits(id, 'claude') ?? false : undefined);
 	activeClaudeUi = claudeUi;
+	const startClaudeCapture = async () => {
+		const id = recording.sessionId;
+		if (await claudeUi.start() && recording.sessionId === id) { captureHealth.initializing('claude'); }
+	};
 	context.subscriptions.push({ dispose: () => { void claudeUi.dispose(); claudeParser.dispose(); } },
 		vscode.commands.registerCommand(START_CLAUDE_CAPTURE_COMMAND, async () => {
 			if (!recording.isRecording) { void vscode.window.showInformationMessage('Start recording before approving a Claude Code assessment session.'); return; }
-			captureHealth.initializing('claude');
-			await claudeUi.start();
+			await startClaudeCapture();
 		}),
 		vscode.commands.registerCommand(REVOKE_CLAUDE_CAPTURE_COMMAND, () => claudeUi.revoke()));
 
-	const primaryWorkspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-	if (primaryWorkspace) {
-		const cursorCapture = new CursorCapture(recording, writer, {
-			workspacePath: primaryWorkspace,
-			appName: vscode.env.appName,
-			onDiagnostic: (diagnostic, details) => {
-				output.appendLine('Cursor capture diagnostic: ' + diagnostic + (details ? ' ' + JSON.stringify(details) : ''));
-			},
-			onStateChange: state => {
-				if (state === 'ready') {
-					captureHealth.readerReady('cursor', [primaryWorkspace]);
-				} else if (state === 'interrupted') {
-					captureHealth.interrupted('cursor');
-				} else if (state === 'initializing') {
-					captureHealth.initializing('cursor');
-				}
-			}
-		});
-		const copilotCapture = new CopilotCapture(recording, writer, {
-			workspacePath: primaryWorkspace,
-			onDiagnostic: (diagnostic, details) => {
-				output.appendLine('Copilot capture diagnostic: ' + diagnostic + (details ? ' ' + JSON.stringify(details) : ''));
-			},
-			onStateChange: state => {
-				if (state === 'ready') {
-					captureHealth.readerReady('copilot', [primaryWorkspace]);
-				} else if (state === 'interrupted') {
-					captureHealth.interrupted('copilot');
-				} else if (state === 'initializing') {
-					captureHealth.initializing('copilot');
-				}
-			}
-		});
-		context.subscriptions.push(
-			{ dispose: () => cursorCapture.dispose() },
-			{ dispose: () => copilotCapture.dispose() }
-		);
-	}
 
 	if (queue) {
 		const notices: Record<LocalDataNotice, string> = {
@@ -602,7 +699,7 @@ export async function activate(context: vscode.ExtensionContext) {
 					await LocalEventQueue.assertStorageOutsideWorkspaces(vscode.Uri.file(path), vscode.workspace.workspaceFolders ?? []);
 				}
 			},
-			drain: async () => { await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeCodexReader?.flush(); await activeCodexParser?.flush(); await activeClaudeParser?.flush(); await correlator.flush(); await writer.flush(); },
+			drain: async () => { await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeNativeIde?.flush(); await activeCodexReader?.flush(); await activeCodexParser?.flush(); await activeClaudeParser?.flush(); await correlator.flush(); await writer.flush(); },
 			cleared: async () => {
 				await diffs.clearStoppedEvidence(); await correlator.clearStoppedEvidence(); activeDiscovery?.clearStoppedRegistry(); writer.resetAfterCleanup();
 				const health = await queue!.getHealth(); renderHealth(health);
@@ -649,10 +746,6 @@ export async function activate(context: vscode.ExtensionContext) {
 									try { renameSync(dbPath + ext, dbPath + ext + backupSuffix); } catch {}
 								}
 							}
-						}
-						const keyFile = join(queueStorageUri.fsPath, 'evidence-keyring.json');
-						if (existsSync(keyFile)) {
-							try { renameSync(keyFile, keyFile + backupSuffix); } catch {}
 						}
 						const reload = await vscode.window.showInformationMessage('Local storage was safely archived. Reload window to initialize fresh storage.', 'Reload Window');
 						if (reload === 'Reload Window') {
@@ -743,7 +836,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 
 	const flushStoppedRecording = async (stoppedSession: string | undefined): Promise<void> => {
-		await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeCodexReader?.flush(); await activeCodexParser?.flush();
+		await diffs.flush(); await tracker.flush(); await activeManagedCodex?.flush(); await activeNativeCodex?.flush(); await activeNativeIde?.flush(stoppedSession); await activeCodexReader?.flush(); await activeCodexParser?.flush();
 		await activeClaudeParser?.flush(); await activeDiscovery?.flush(); await activeClaudeParser?.finishRecording();
 		await correlator.finishSession(stoppedSession); await writer.flush(); await writer.completeSession(stoppedSession);
 		if (stoppedSession) { await queue?.suspendDisclosureCapture(stoppedSession, undefined, true); }
@@ -773,6 +866,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	const assessmentDelivery = queue && assessmentApi instanceof RailsAssessmentApiClient
 		? new AssessmentEventDelivery(queue, assessmentStore, assessmentApi, status => {
 			output.appendLine('Assessment delivery status: ' + status);
+			assessmentStatusChanged.fire();
 			if (status === 'authentication') { void activeAssessment?.showStatus(); }
 		}) : undefined;
 	const workflowLifecycle: AssessmentWorkflowLifecycle | undefined = queue && assessmentApi instanceof RailsAssessmentApiClient ? {
@@ -781,6 +875,8 @@ export async function activate(context: vscode.ExtensionContext) {
 		recover: (auth, ids, signal) => activeWorkflow!.recover(auth, ids, signal)
 	} : undefined;
 	const assessment = new AssessmentController(assessmentApi, assessmentStore, recording, {
+		validateStartWorkspace: async () => { await validateAssessmentWorkspace(); },
+		prepareStopForSubmission: id => activeNativeIde?.prepareStopForSubmission(id),
 		flushStopped: async id => {
 			await flushStoppedRecording(id);
 			if (writer.isDegraded || !queue) { throw new AssessmentApiError('storage'); }
@@ -798,6 +894,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	const disclosureClient = queue && assessmentApi instanceof RailsAssessmentApiClient ? new RailsDisclosureConsentClient() : undefined;
 	if (disclosureClient) { context.subscriptions.push(disclosureClient); }
 	const approvedAssessmentSources = (id: string) => [
+		...(['cursor', 'copilot'] as const).flatMap(source => (activeNativeIde?.getApprovals(id, source) ?? [])
+			.map(entry => ({ workspaceId: entry.workspaceId, session: { source, source_session_id: entry.sourceSessionId } }))),
 		...([...(activeManagedCodex?.getApprovals(id) ?? []), ...(activeNativeCodex?.getApprovals(id) ?? [])].map(entry => ({ workspaceId: entry.workspaceId, session: { source: 'codex' as const, source_session_id: entry.sourceSessionId } }))),
 			...(privacyParser?.hasAdmittedContentConsent(id) ? (privacyDiscovery?.getRegistry() ?? []).filter(entry => entry.recordingSessionId === id
 				&& entry.status === 'confirmed' && entry.reason === 'user_confirmed' && entry.sourceSessionId && entry.workspaceId)
@@ -812,7 +910,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	if (processorPolicyClient) { context.subscriptions.push(processorPolicyClient); }
 	const processingConsent = queue && processingClient ? new AssessmentProcessingConsent(context.secrets, queue, processingClient, approvedAssessmentSources, scope => processorPolicyClient!.get(scope.auth, AbortSignal.timeout(10000))) : undefined;
 	if (queue && assessmentApi instanceof RailsAssessmentApiClient && processingConsent) {
-		const messages = { ready: 'Assessment permissions ready. Use Connect Current AI Chat for a separately confirmed native Codex session, or optionally Launch Assessment AI Session. Unrelated chats remain excluded.',
+		const messages = { ready: 'Assessment permissions ready. Use Connect Current AI Chat for an existing supported chat, or Launch Assessment AI Session for a tracked launch.',
 			source_ready: 'Assessment AI source authorization confirmed. Reader initialization is still required before capture-ready.', source_blocked: 'Assessment AI session authorization failed. No unapproved session content was imported.',
 			unavailable: 'Assessment permission refresh failed or consent changed. Capture stopped safely; evidence is preserved. Check Assessment Status before resuming.',
 			withdrawn: 'Assessment workflow consent withdrawn. Existing evidence is retained; withdrawal is not submission or deletion.' };
@@ -826,28 +924,49 @@ export async function activate(context: vscode.ExtensionContext) {
 				output.appendLine(`${parts.join('. ')}. No response content was logged.`);
 			}),
 			() => (vscode.workspace.workspaceFolders ?? []).map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
-			async detail => await vscode.window.showWarningMessage('Agree to this assessment recording, upload, disclosure and AI-processing scope?', { modal: true,
-				detail: 'Workspace folders: ' + (vscode.workspace.workspaceFolders ?? []).map(folder => folder.name).join(', ') + '\n\n' + detail }, 'Agree & Start Assessment') === 'Agree & Start Assessment',
+			async (notice, reviewCurrent) => {
+				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
+				const selected = await vscode.window.showWarningMessage('Review and start assessment', { modal: true, detail },
+					ASSESSMENT_START_APPROVAL, OPEN_ASSESSMENT_FOLDER);
+				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
+					void vscode.commands.executeCommand('vscode.openFolder');
+				}
+				return selected === ASSESSMENT_START_APPROVAL;
+			},
 			async (auth, state) => processingConsent.acceptWorkflowReceipt({ auth, localSessionIds: assessment.associatedRecordingSessionIds,
 				currentRecording: state.request.local_recording_session_id,
 				current: () => assessment.isAssociatedSession(state.request.local_recording_session_id) && !assessment.view.archiving }, state),
 			code => {
 				output.appendLine(`Assessment authorization state transition: ${code}.`);
 				output.appendLine(messages[code]);
-				if (code !== 'source_ready') { void vscode.window.showInformationMessage(messages[code]); }
+				if (code !== 'source_ready' && code !== 'ready') { void vscode.window.showInformationMessage(messages[code]); }
 			},
-			async () => {
-				const available: ('codex' | 'claude')[] = [];
-				const results = await Promise.allSettled([
-					promisify(execFile)('codex', ['--help'], { timeout: 5000, maxBuffer: 65536 }),
-					promisify(execFile)('claude', ['--help'], { timeout: 5000, maxBuffer: 65536 })
-				]);
-				if (results[0].status === 'fulfilled' && results[0].value.stdout.includes('--no-daemon') && results[0].value.stdout.includes('--cd')) { available.push('codex'); }
-				if (results[1].status === 'fulfilled' && results[1].value.stdout.includes('--plugin-dir') && results[1].value.stdout.includes('--session-id')) { available.push('claude'); }
-				return available;
-			}, failure => {
+			availableTrackedProviders, failure => {
 				output.appendLine(`Assessment permission refresh failed: stage=${failure.stage}; reason=${failure.reason}; elapsed_ms=${failure.elapsedMs}. Capture stopped; evidence preserved. No automatic restart.`);
-			});
+			}, undefined, nativeIdeProviders);
+		activeNativeIde = new NativeIdeChatCapture(recording, writer, activeWorkflow, (provider, state) => {
+			const name = DISCLOSURE_SOURCE_LABELS[provider];
+			if (state === 'initializing') { captureHealth.initializing(provider); return; }
+			if (state === 'declined') { captureHealth.cancelInitializing(provider); return; }
+			if (state === 'selection_unavailable') {
+				void vscode.window.showWarningMessage(`Could not read the selected ${name} chat. The previously connected chat is still active.`);
+				return;
+			}
+			if (state === 'ready' || state === 'recovered') {
+				captureHealth.reconcile(provider, (activeNativeIde?.getApprovals(recording.sessionId ?? '', provider) ?? []).map(s => s.sourceSessionId));
+				void vscode.window.showInformationMessage(state === 'recovered' ? `${name} capture resumed for the selected chat.`
+					: `${name} capture is ready. Send a new prompt in the selected chat.`);
+				return;
+			}
+			if (state === 'retrying') {
+				captureHealth.interrupted(provider);
+				void vscode.window.showWarningMessage(`${name} capture paused while the chat store is temporarily unavailable. Retrying the selected chat.`);
+				return;
+			}
+			captureHealth.interrupted(provider);
+			void vscode.window.showWarningMessage(`${name} chat capture ${state}. Check Show Assessment AI Capture Status and use Connect Current AI Chat to reconnect.`);
+		});
+		context.subscriptions.push(activeNativeIde);
 		activeNativeCodex = new NativeCodexCapture(recording, writer, activeWorkflow, state => {
 			if (state === 'initializing') { captureHealth.initializing('codex'); }
 			if (state === 'declined') { captureHealth.cancelInitializing('codex'); }
@@ -884,10 +1003,11 @@ export async function activate(context: vscode.ExtensionContext) {
 				return supported;
 			}
 		}, {
+			confirm: confirmNativeCodex,
 			onDiagnostic: diag => {
 				const messages: Record<string, string> = {
 					prompt_shown: 'Native session notification shown to candidate.',
-					connect_selected: 'Native session notification: candidate selected Connect & Allow.',
+					review_selected: 'Native session notification: candidate chose to review permissions.',
 					not_now_selected: 'Native session notification: candidate selected Not Now.',
 					quiet_selected: 'Native session notification: candidate selected Don\'t Ask Again for this assessment.',
 					prompt_dismissed: 'Native session notification: candidate dismissed prompt.',
@@ -917,18 +1037,22 @@ export async function activate(context: vscode.ExtensionContext) {
 				pre_enrollment_omitted: 'Codex activity before source enrollment was omitted. Wait for capture-ready confirmation before entering assessment prompts.' }[reason];
 				output.appendLine(message); void vscode.window.showInformationMessage(message); });
 		context.subscriptions.push(activeWorkflow, { dispose: () => { void activeManagedCodex?.dispose(); } },
-			vscode.commands.registerCommand('ai-developer-tracker.launchAssessmentAiSession', async () => {
+			vscode.commands.registerCommand(LAUNCH_ASSESSMENT_AI_SESSION, async (requested?: unknown) => {
 				try {
 					const id = recording.sessionId;
 					if (!id || !assessment.isAssociatedSession(id) || !recording.isRecording) { throw new AssessmentApiError('consent_required'); }
-					const provider = await vscode.window.showQuickPick(['Codex', 'Claude Code'], { title: 'Launch a tracked assessment AI session' });
-					if (!provider) { return; }
-					if (provider === 'Claude Code') { captureHealth.initializing('claude'); await claudeUi.start(); return; }
+					const available = (await availableTrackedProviders()).filter(provider => activeWorkflow!.permits(id, provider));
+					if (recording.sessionId !== id) { return; }
+					if (!available.length) { throw new AssessmentApiError('unavailable'); }
+					const provider = requested === undefined ? (await vscode.window.showQuickPick(available.map(provider => ({
+						label: DISCLOSURE_SOURCE_LABELS[provider], provider
+					})), { title: 'Launch a tracked assessment AI session' }))?.provider : available.find(provider => provider === requested);
+					if (!provider || recording.sessionId !== id || !activeWorkflow!.permits(id, provider)) { return; }
+					if (provider === 'claude') { await startClaudeCapture(); return; }
 					const folders = tracker.getApprovedFolders(); const folder = folders.length === 1 ? folders[0] : (await vscode.window.showQuickPick(folders.map(folder => ({ label: folder.name, folder })), { title: 'Assessment workspace' }))?.folder;
 					if (!folder || !activeWorkflow!.permits(id, 'codex')) { throw new AssessmentApiError('consent_required'); }
-					const help = (await promisify(execFile)('codex', ['--help'], { timeout: 5000, maxBuffer: 65536 })).stdout;
-					if (!help.includes('--no-daemon') || !help.includes('--cd')) { throw new AssessmentApiError('unavailable'); }
 					const launch = await activeManagedCodex!.create(folder.uri.fsPath, createHash('sha256').update(folder.uri.toString()).digest('hex'));
+					if (recording.sessionId !== id || !activeWorkflow!.permits(id, 'codex')) { return; }
 					const terminal = vscode.window.createTerminal({ name: 'Codex assessment session', cwd: vscode.Uri.file(launch.root), shellPath: 'codex',
 						shellArgs: ['--no-daemon', '--cd', launch.root, '-c', 'cli_auth_credentials_store="keyring"'],
 						env: { CODEX_HOME: launch.home, OPENAI_API_KEY: null, CODEX_API_KEY: null } }); terminal.show();
@@ -943,14 +1067,35 @@ export async function activate(context: vscode.ExtensionContext) {
 				}); } catch { void vscode.window.showWarningMessage('Permissions are not confirmed revoked on Rails. Local capture/delivery remain blocked; evidence is retained. Retry the relevant revoke command after restoring connectivity.'); }
 			}));
 	}
+	try {
+		if (await assessmentStore.migrateLegacyCredentials()) {
+			output.appendLine('Some assessment credentials could not be migrated to SecretStorage. Check secure storage access and reload. Existing assessment evidence is preserved.');
+		}
+	} catch {
+		output.appendLine('Assessment credential migration could not read local extension state. Check local storage access and reload.');
+	}
 	await assessment.initialize();
 	if (disclosureConsent && queue) { context.subscriptions.push(new DisclosureCaptureMonitor(recording, assessment, disclosureConsent, queue, undefined, 5000, id => !!workflowLifecycle && assessment.isAssociatedSession(id))); }
-	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, async () => {
+	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, {
+		recordingId: () => recording.isRecording && recording.sessionId && assessment.isAssociatedSession(recording.sessionId) ? recording.sessionId : undefined,
+		capture: () => captureHealth.viewForSessions(assessment.associatedRecordingSessionIds),
+		canConnect: () => !!activeWorkflow,
+		onChange: assessmentStatusChanged.event
+	}, async () => {
 		const id = recording.sessionId;
-		if (recording.isRecording && id && assessment.isAssociatedSession(id) && !interactionCounts.get(id)) {
-			void vscode.window.showWarningMessage('No AI prompt/response events were captured in this recording. Submission will continue with the evidence actually retained. Use Connect Current AI Chat for supported native Codex sessions or the optional Launch Assessment AI Session, and wait for verified capture-ready confirmation. Use Show Recorded Event Summary to inspect counts.');
+		if (recording.isRecording && id && assessment.isAssociatedSession(id) && captureHealth.view.readers.length && !interactionCounts.get(id)) {
+			void vscode.window.showWarningMessage('No AI prompt/response events were captured in this recording. Submission will continue with the evidence actually retained. Use Connect Current AI Chat for supported native sessions or the optional Launch Assessment AI Session, and wait for verified capture-ready confirmation. Use Show Recorded Event Summary to inspect counts.');
 		}
+	}, message => {
+		const id = recording.sessionId;
+		if (!id || !activeWorkflow || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
+		void vscode.window.showInformationMessage(`${message} AI chat capture is optional.`, CONNECT_AI_CHAT_ACTION).then(selected => {
+			if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id && assessment.isAssociatedSession(id)) {
+				void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND);
+			}
+		});
 	}),
+		registerAssessmentSetupLink(context.extension.id),
 		...registerDisclosureCommands(assessment, disclosureConsent),
 		...registerProcessingCommands(assessment, processingConsent),
 		vscode.workspace.onDidChangeConfiguration(event => {
@@ -1021,6 +1166,7 @@ export async function activate(context: vscode.ExtensionContext) {
 export async function deactivate(): Promise<void> {
 	await activeAssessment?.dispose(); activeWorkflow?.dispose(); activeWorkflow = undefined;
 	activeAssessmentDiscovery?.dispose(); activeAssessmentDiscovery = undefined;
+	activeNativeIde?.dispose(); await activeNativeIde?.flush(); activeNativeIde = undefined;
 	await activeNativeCodex?.flush(); await activeNativeCodex?.dispose(); activeNativeCodex = undefined;
 	await activeManagedCodex?.flush(); await activeManagedCodex?.dispose(); activeManagedCodex = undefined; activeRailsApi?.dispose(); activeRailsApi = undefined;
 	await activeClaudeUi?.dispose(); activeClaudeUi = undefined;

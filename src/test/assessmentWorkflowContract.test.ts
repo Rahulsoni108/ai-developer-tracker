@@ -96,6 +96,13 @@ suite('Assessment workflow contract foundation', () => {
 		const tampered = policy(); tampered.processor_policy.processor_scope.model = 'other';
 		assert.equal(validWorkflowPolicy(tampered, '42'), false);
 	});
+	test('accepts known native providers in workflow policies and intents', () => {
+		const advertised = { ...policy(), providers: ['claude', 'codex', 'cursor', 'copilot'] };
+		assert.ok(validWorkflowPolicy(advertised, '42'));
+		assert.equal(validWorkflowPolicy({ ...advertised, providers: ['codex', 'unknown'] }, '42'), false);
+		assert.equal(validWorkflowPolicy({ ...advertised, providers: ['cursor', 'cursor'] }, '42'), false);
+		assert.ok(validWorkflowStartRequest({ ...request(), providers: ['claude', 'cursor'] }));
+	});
 	test('start intent has no ownership, timestamp or blanket privacy bypass fields', () => {
 		const good = request(); assert.ok(validWorkflowStartRequest(good));
 		for (const change of [{ candidate_id: 1 }, { coding_session_id: '42' }, { consented_at: '2030-01-01' },

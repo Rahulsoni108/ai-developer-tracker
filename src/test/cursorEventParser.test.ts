@@ -75,7 +75,7 @@ suite('Cursor Event Parser', () => {
 		assert.ok(diagnostics.includes('empty_prompt_skipped'));
 	});
 
-	test('parses generation into valid ai.response.completed event', async () => {
+	test('ignores generation summaries and uses actual reply text with the chat source', async () => {
 		const writer = new MockWriter();
 		const parser = new CursorEventParser(writer, {
 			recordingSessionId: sessionId,
@@ -91,13 +91,14 @@ suite('Cursor Event Parser', () => {
 			source: 'cursor_generation'
 		};
 
-		const event = await parser.handleGeneration(generation);
+		assert.equal(await parser.handleGeneration(generation), undefined);
+		const event = await parser.handleGeneration({ ...generation, responseSnippet: 'Here is the updated controller' });
 		assert.ok(event);
 		assert.equal(event?.eventType, 'ai.response.completed');
 		assert.equal(event?.source, 'cursor');
 		assert.equal(event?.sessionId, sessionId);
-		assert.equal(event?.sourceSessionId, generationUUID);
-		assert.equal((event?.payload as CodexMessagePayload).text, 'Refactored auth controller to use JWT validation');
+		assert.equal(event?.sourceSessionId, workspaceId);
+		assert.equal((event?.payload as CodexMessagePayload).text, 'Here is the updated controller');
 		assert.equal(event?.payload.sourceRecord.recordType, 'cursor_generation');
 
 		// Strict schema validator check
@@ -157,7 +158,8 @@ suite('Cursor Event Parser', () => {
 			generationUUID: randomUUID(),
 			unixMs: Date.now(),
 			type: 'composer',
-			textDescription: 'first answer',
+			textDescription: 'summary',
+			responseSnippet: 'first answer',
 			source: 'cursor_generation'
 		});
 		const p2 = await parser.handlePrompt({

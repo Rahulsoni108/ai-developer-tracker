@@ -3,14 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, mkdir, writeFile, appendFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { canonicalSha256 } from '../canonicalJson';
 import { RecordingController } from '../recording';
 import { AssessmentController } from '../assessmentController';
+import { assessmentStartRecovery } from '../assessmentStartDiagnostics';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
-import { validWorkflowStartBundle, validWorkflowSourceBundle, type WorkflowPolicy } from '../assessmentWorkflowContract';
-import { validNativeSourceBundle, nativeIdentityDigest, NATIVE_SESSION_VERSION } from '../assessmentNativeSession';
+import { validWorkflowStartBundle, validWorkflowSourceBundle, type WorkflowPolicy, type WorkflowProvider } from '../assessmentWorkflowContract';
+import { validNativeSourceBundle, nativeIdentityDigest, NATIVE_SESSION_VERSION, NATIVE_IDE_SESSION_VERSION, type NativeIdeProvider } from '../assessmentNativeSession';
 import { PROCESSING_DISPATCH_LIMITATIONS } from '../processorPolicy';
 import { NativeCodexCapture } from '../nativeCodexCapture';
 import { EventPersistence } from '../eventPersistence';
@@ -42,17 +44,20 @@ function policy(): WorkflowPolicy {
 suite('Explicit workflow consent integration', () => {
  let root: string; let queue: AsyncLocalEventQueue; let recording: RecordingController; let workflow: AssessmentWorkflowConsent;
  let controller: AssessmentController; let writer: EventPersistence; let auth: AssessmentAuthentication;
+ let store: AssessmentConnectionStore; let api: AssessmentApiClient;
  let secrets: Map<string,string>; let memory: Map<string,unknown>; let status: AssessmentServerStatus;
  let accepted: boolean; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
  let initial: WorkflowStartBundle | undefined; let uploadId: string; let revoked: boolean; let windowsClosed: boolean;
  let disclosures: { request: DisclosureRequest; receipt: Record<string,unknown> }[];
  let processing: Map<string,{ request: ProcessingRequest; receipt: Record<string,unknown> }>;
  let workspaceIds: string[]; let mutation: ((value: unknown) => unknown) | undefined;
+ let availableProviders: WorkflowProvider[]; let consentNotice: string | undefined;
+ let nativeIde: NativeIdeProvider[]; let ideCapability: boolean;
  let nativeSupported: boolean; let nativeSources: { sourceSessionId: string; workspaceId: string }[];
  let refreshFailures: WorkflowRefreshFailure[]; let refreshHttpStatus: number | undefined; let diagnosticThrows: boolean;
  let processingLedger: AssessmentProcessingConsent;
  let refreshClock: (() => bigint) | undefined;
- let onRefreshRequest: (() => void) | undefined;
+ let onRefreshRequest: (() => void | Promise<void>) | undefined;
  const json = (data: unknown) => ({ status: 200, headers: {}, contentType: 'application/json', body: JSON.stringify({ data: mutation ? mutation(data) : data }) });
  function response(bundle: WorkflowStartBundle | WorkflowSourceBundle) {
   const localId = 'upload' in bundle ? bundle.intent.local_recording_session_id : bundle.disclosure.local_recording_session_id;
@@ -86,22 +91,27 @@ suite('Explicit workflow consent integration', () => {
  }
  const transport: UploadTransport = { send: async request => {
   assert.equal(request.endpoint.origin, origin); assert.equal(request.token, auth.credential);
-  const path = request.endpoint.pathname.split('/').at(-1)!; requests.push(path);
-  if (path === 'status') { onRefreshRequest?.(); }
+  const path = request.endpoint.pathname.endsWith('/session_capabilities/v2') ? 'session_capabilities/v2' : request.endpoint.pathname.split('/').at(-1)!;
+  requests.push(path);
+  if (path === 'status') { await onRefreshRequest?.(); }
   if (path === 'status' && refreshHttpStatus) { return { status: refreshHttpStatus, headers: {}, contentType: 'application/json', body: '{"error":"Synthetic denial"}' }; }
   if (path === fail) { throw new Error('Synthetic network failure'); }
   const body = request.body ? JSON.parse(request.body) : {};
   if (path === 'policy') { assert.equal(request.method, 'GET'); return json(policy()); }
-  if (path === 'session_capabilities') { return nativeSupported ? json({ authorization_version: NATIVE_SESSION_VERSION, coding_session_id: '42', server_time: START,
-   modes: { extension_launched: ['codex','claude'], native_confirmed: ['codex'] }, requires_explicit_confirmation: true, prospective_only: true })
-   : { status: 404, headers: {}, contentType: 'application/json', body: '{"error":"Unavailable"}' }; }
+  if (path.startsWith('session_capabilities')) {
+   const v2 = path === 'session_capabilities/v2';
+   return (v2 ? ideCapability : nativeSupported) ? json({ authorization_version: v2 ? NATIVE_IDE_SESSION_VERSION : NATIVE_SESSION_VERSION,
+    coding_session_id: '42', server_time: START, modes: { extension_launched: ['codex','claude'], native_confirmed: v2 ? ['codex', 'cursor', 'copilot'] : ['codex'] },
+    requires_explicit_confirmation: true, prospective_only: true })
+    : { status: 404, headers: {}, contentType: 'application/json', body: '{"error":"Unavailable"}' };
+  }
   if (path === 'start') {
    assert.ok(validWorkflowStartBundle(body)); initial = body; addScopes(body); status = { ...status, state: 'active', startedAt: START, deadline: END, localRecordingSessionIds: [...status.localRecordingSessionIds, body.intent.local_recording_session_id] };
    return json(response(body));
   }
   if (path === 'sources') { assert.ok(validWorkflowSourceBundle(body)); addScopes(body); return json(response(body)); }
   if (path === 'native_sources') { assert.ok(validNativeSourceBundle(body)); assert.equal(nativeIdentityDigest('42', body), body.intent.identity_digest); addScopes(body);
-   return json({ authorization_version: NATIVE_SESSION_VERSION, connection_mode: 'native_confirmed', identity_digest: body.intent.identity_digest, authorization: response(body) }); }
+   return json({ authorization_version: body.intent.authorization_version, connection_mode: 'native_confirmed', identity_digest: body.intent.identity_digest, authorization: response(body) }); }
   if (path === 'status') { assert.deepEqual(body, { workflow_consent_id: initial!.intent.request_id }); return json(response(initial!)); }
   if (request.method === 'DELETE') {
    revoked = true; for (const d of disclosures) { d.receipt.state = 'revoked'; d.receipt.revoked_at = START; d.receipt.upload_scope_state = 'revoked'; }
@@ -113,9 +123,10 @@ suite('Explicit workflow consent integration', () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-'))); queue = await openTestWorkerQueue({ scheme: 'file', fsPath: root }, []);
   secrets = new Map(); memory = new Map(); accepted = true; dialogs = 0; oldUploadDialogs = 0; requests = []; initial = undefined;
   uploadId = randomUUID(); revoked = false; windowsClosed = false; disclosures = []; processing = new Map(); workspaceIds = [W]; mutation = undefined; fail = undefined; nativeSupported = false; nativeSources = [];
+  availableProviders = ['claude', 'codex']; consentNotice = undefined; nativeIde = []; ideCapability = false;
   refreshFailures = []; refreshHttpStatus = undefined; diagnosticThrows = false;
   refreshClock = undefined; onRefreshRequest = undefined;
-  auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: END }, credential: 'adt_ext_' + 'a'.repeat(43) };
+  auth = { connection: { mode: 'rails', apiOrigin: origin, codingSessionId: '42', uploadEndpoint: origin + '/api/v2/coding_session/extension/events', credentialExpiresAt: '2030-01-01T12:00:00.000Z' }, credential: 'adt_ext_' + 'a'.repeat(43) };
   status = { codingSessionId: '42', state: 'paired', serverTime: START, localRecordingSessionIds: [] };
   recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} }, current => workflow.confirmRecording(current));
   writer = new EventPersistence(queue, { write: async () => {}, flush: async () => {} });
@@ -123,14 +134,14 @@ suite('Explicit workflow consent integration', () => {
   processingLedger = new AssessmentProcessingConsent({ get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } }, queue,
    { send: async () => { throw new Error('Workflow receipts must not issue independent consent requests'); } }, () => []);
   workflow = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
-   new RailsWorkflowConsentClient(transport), () => workspaceIds, async notice => { dialogs++; assert.ok(notice.includes('Synthetic Processor')); return accepted; },
+   new RailsWorkflowConsentClient(transport), () => workspaceIds, async notice => { dialogs++; consentNotice = notice; assert.ok(notice.includes('Synthetic Processor')); return accepted; },
    (identity, state) => processingLedger.acceptWorkflowReceipt({ auth: identity, localSessionIds: controller.associatedRecordingSessionIds,
     currentRecording: state.request.local_recording_session_id, current: () => controller.isAssociatedSession(state.request.local_recording_session_id) && !controller.view.archiving }, state),
-   undefined, undefined, diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
-   () => refreshClock ? refreshClock() : process.hrtime.bigint());
-  const api: AssessmentApiClient = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
+   undefined, async () => [...availableProviders], diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
+   () => refreshClock ? refreshClock() : process.hrtime.bigint(), () => nativeIde);
+  api = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
    startOrResume: async () => { throw new Error('Legacy start must not be called'); }, submit: async () => { throw new Error('Not a finalization test'); } };
-  const store = new AssessmentConnectionStore({ get: <T>(key: string, fallback?: T) => (memory.get(key) ?? fallback) as T,
+  store = new AssessmentConnectionStore({ get: <T>(key: string, fallback?: T) => (memory.get(key) ?? fallback) as T,
    update: async (key,value) => { memory.set(key, structuredClone(value)); } }, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } });
   controller = new AssessmentController(api, store, recording, { flushStopped: async id => { await writer.flush(); await writer.completeSession(id); },
    getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {} }, async () => { oldUploadDialogs++; return true; }, () => {}, 2000, undefined, undefined, () => {}, workflow);
@@ -146,6 +157,52 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
   assert.ok(await queue.getPendingCount());
   assert.equal([...secrets.values()].some(s => s.includes(auth.credential) && s.startsWith('{')), false);
+ });
+ test('starts with the four-provider Rails policy using only the available supported provider', async () => {
+  availableProviders = ['claude'];
+  mutation = value => value && typeof value === 'object' && 'providers' in value
+   ? { ...value, providers: ['claude', 'codex', 'cursor', 'copilot'] } : value;
+
+  await controller.start();
+
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['claude']);
+  assert.match(consentNotice ?? '', /AI providers ready for setup: Claude Code/);
+  assert.doesNotMatch(consentNotice ?? '', /cursor|copilot/i);
+ });
+ test('enrolls only the current supported IDE chat after a separate v2 confirmation', async () => {
+  availableProviders = [];
+  nativeIde = ['cursor'];
+  ideCapability = true;
+  mutation = value => value && typeof value === 'object' && 'providers' in value
+   ? { ...value, providers: ['cursor', 'copilot'] } : value;
+  await controller.start();
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities/v2', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['cursor']);
+  const identity = { workspaceId: W, sourceSessionId: randomUUID(), sourceFileReference: 'cursor-file:' + 'b'.repeat(64), createdAt: START };
+  assert.equal(await workflow.enrollNative(identity, async () => false, 'cursor'), undefined);
+  assert.ok(!requests.includes('native_sources'));
+  assert.equal(await workflow.enrollNative(identity, async notice => {
+   assert.match(notice, /verified native Cursor assessment session/);
+   assert.match(notice, /recruiter review/);
+   return true;
+  }, 'cursor'), START);
+  assert.equal(requests.filter(path => path === 'native_sources').length, 1);
+  assert.deepEqual(disclosures.at(-1)?.request.categories, ['ai_interactions']);
+  assert.deepEqual(disclosures.at(-1)?.request.approved_source_sessions, [{ source: 'cursor', source_session_id: identity.sourceSessionId }]);
+  assert.deepEqual([...processing.values()].at(-1)?.request.approved_source_sessions, disclosures.at(-1)?.request.approved_source_sessions);
+  assert.equal(await workflow.supportsNative('copilot'), false);
+ });
+ test('preserves native Codex on a server without the IDE capability', async () => {
+  availableProviders = [];
+  nativeIde = ['copilot'];
+  nativeSupported = true;
+  await controller.start();
+  assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
+  assert.deepEqual(requests, ['policy', 'session_capabilities/v2', 'session_capabilities', 'start']);
+  assert.deepEqual(initial?.intent.providers, ['codex']);
  });
  test('realistic independent serialization times still activate recording and encrypted protocol-2 capture', async () => {
   mutation = value => {
@@ -174,10 +231,17 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(controller.view.state, 'paired');
  });
  test('no supported installed provider fails preflight before consent or server start', async () => {
-  const unavailable = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
-   new RailsWorkflowConsentClient(transport), () => [W], async () => { throw new Error('No consent without supported capture'); }, async () => {}, () => {}, async () => []);
-  try { await assert.rejects(unavailable.prepare(auth, AbortSignal.timeout(1000))); assert.equal(initial, undefined); assert.equal(dialogs, 0); }
-  finally { unavailable.dispose(); }
+  availableProviders = [];
+  await controller.start();
+  assert.equal(controller.view.lastStart?.step, 'provider_unavailable');
+  assert.equal(assessmentStartRecovery(controller.view.lastStart!).action, 'Check Again');
+  assert.equal(initial, undefined);
+  assert.equal(dialogs, 0);
+  assert.equal(controller.view.deadline, undefined);
+  availableProviders = ['codex'];
+  await controller.start();
+  assert.equal(dialogs, 1);
+  assert.equal(controller.view.state, 'active');
  });
  test('source retries reuse the original explicit requests without granting on a lost response', async () => {
   await controller.start(); const sourceId = randomUUID(); fail = 'sources';
@@ -340,6 +404,31 @@ suite('Explicit workflow consent integration', () => {
   await assert.rejects(workflow.enrollNative({ ...identity, sourceFileReference: 'codex-file:' + 'd'.repeat(64) }, async () => true));
   assert.equal(disclosures.length, 2);
  });
+ test('native enrollment queued after consent cannot be dispatched for a replacement recording', async () => {
+  await controller.start(); const first = recording.sessionId!;
+  nativeSupported = true;
+  let enter!: () => void; let release!: () => void; let confirm!: () => void;
+  const entered = new Promise<void>(done => { enter = done; });
+  const held = new Promise<void>(done => { release = done; });
+  const confirmed = new Promise<void>(done => { confirm = done; });
+  onRefreshRequest = () => { onRefreshRequest = undefined; enter(); return held; };
+  const blocking = assert.rejects(workflow.enroll('codex', randomUUID(), W));
+  await entered;
+  const identity = { sourceSessionId: randomUUID(), workspaceId: W, sourceFileReference: 'codex-file:' + 'd'.repeat(64), createdAt: START };
+  const pending = workflow.enrollNative(identity, async () => { confirm(); return true; });
+  try {
+   await confirmed; await nextTurn();
+   recording.stop();
+   await controller.start();
+   assert.notEqual(recording.sessionId, first);
+   assert.equal(controller.view.state, 'active');
+   release();
+   await assert.rejects(pending, AssessmentApiError);
+   await blocking;
+   assert.equal(requests.includes('native_sources'), false);
+   assert.equal([...secrets.keys()].some(key => key.endsWith(identity.sourceSessionId)), false);
+  } finally { release(); await Promise.allSettled([pending, blocking]); }
+ });
  test('native reader sends only future sanitized events into encrypted storage with durable protocol-2 approval', async () => {
   nativeSupported = true; await controller.start();
   const workspace = join(root, 'workspace'); const sessions = join(root, 'provider-sessions'); await mkdir(workspace); await mkdir(sessions);
@@ -427,6 +516,80 @@ suite('Explicit workflow consent integration', () => {
    new RailsWorkflowConsentClient(transport), () => [W], async () => { throw new Error('No automatic consent'); }, async () => {});
   try { await fresh.recover(auth, [id], AbortSignal.timeout(1000)); assert.equal(recording.isRecording, false); assert.equal(fresh.permits(id, 'codex'), false); }
   finally { fresh.dispose(); }
+ });
+ test('reload recovers expired workflow receipts and submits pending encrypted evidence without restarting capture', async () => {
+  await controller.start();
+  const id = recording.sessionId!;
+  const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified',
+   timestamp: new Date(START), payload: { relativePath: 'src/synthetic.ts' } });
+  await writer.write(event);
+  const binding = { codingSessionId: '42', origin, consentReceiptId: uploadId };
+  const approval = (await queue.getAssessmentUploadContext(event, { ...binding, serverTime: START }))?.assessmentEventApproval;
+  assert.equal(approval?.approvalProtocolVersion, 2);
+  assert.equal(await queue.getPendingCount(), 1);
+
+  await controller.dispose(); workflow.dispose(); recording.dispose(); await writer.close();
+  queue = await openTestWorkerQueue({ scheme: 'file', fsPath: root }, []);
+  writer = new EventPersistence(queue, { write: async () => {}, flush: async () => {} });
+  recording = new RecordingController({ text: '', tooltip: '', command: '', show() {}, dispose() {} },
+   async () => { assert.fail('Reload must not request recording consent'); });
+  workflow = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
+   new RailsWorkflowConsentClient(transport), () => [W], async () => { assert.fail('Reload must not start a workflow'); }, async () => {});
+
+  const late = '2030-01-01T11:00:01.000Z';
+  status = { ...status, state: 'expired', serverTime: late };
+  mutation = value => {
+   const recovered = structuredClone(value) as ReturnType<typeof response>;
+   recovered.state = 'blocked'; recovered.server_time = late;
+   recovered.status = { ...recovered.status, state: 'expired', server_time: late };
+   recovered.upload.receipt = { ...recovered.upload.receipt, state: 'expired', server_time: late,
+    evidence_window: { starts_at: START, ends_at: END, stopped_at: END } };
+   for (const item of [recovered.disclosure, ...recovered.confirmations]) {
+    Object.assign(item.receipt, { state: 'expired', upload_scope_state: 'expired', server_time: late });
+   }
+   return recovered;
+  };
+
+  api.submit = async (_auth, request) => {
+   assert.equal(request.retainedEventCount, 1);
+   assert.deepEqual(request.finalization?.recordings, [{ local_recording_session_id: id, event_count: 1, event_ids_sha256: canonicalSha256([event.eventId]) }]);
+   status = { ...status, state: 'submitted', submission: { request_id: request.requestId,
+    submitted_at: late, event_count: 1, recording_count: 1, contract_version: 1 } };
+   return status;
+  };
+  controller = new AssessmentController(api, store, recording, {
+   flushStopped: async localId => { await writer.flush(); await writer.completeSession(localId); },
+   getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {},
+   freezeFinalization: (scope, existingOnly) => queue.freezeFinalization(scope, existingOnly)
+  }, async () => true, () => {}, 2000, undefined, {
+   disable: async () => {}, enable: async () => {},
+   drain: async ids => {
+    assert.deepEqual(ids, [id]);
+    const target = { ...binding, serverTime: late };
+    const [disclosure] = await queue.getAssessmentDisclosureConsents([event], target);
+    assert.equal(disclosure?.receipt?.state, 'expired');
+    // Delivery rechecks the referenced disclosure receipt before using the immutable proof.
+    await queue.confirmDisclosureConsent({ state: disclosure, requestedAt: process.hrtime.bigint() });
+    const context = await queue.getAssessmentUploadContext(event, target);
+    assert.deepEqual(context?.assessmentEventApproval, approval);
+    await queue.markAcknowledged([event.eventId]);
+    return true;
+   }
+  }, () => {}, workflow);
+  onRefreshRequest = () => assert.equal(controller.view.state, 'submission_pending');
+  await controller.initialize();
+  assert.equal(controller.view.state, 'submission_pending');
+  assert.equal(controller.view.reason, 'session_ended');
+  assert.equal(controller.view.deadline, END);
+  assert.equal(recording.isRecording, false);
+  assert.equal(workflow.permits(id, 'codex'), false);
+  assert.equal(controller.view.uploadConsent, false);
+  assert.equal((await queue.getEvidenceConsent(id))?.captureClosed, true);
+  assert.equal(await queue.getPendingCount(), 1);
+
+  await controller.stopAndSubmit();
+  assert.equal(controller.view.state, 'submitted', JSON.stringify(controller.view));
+  assert.equal(await queue.getPendingCount(), 0);
  });
  test('bundle cannot be broadened to AI categories or another processor before authorization', () => {
   const bundle = createWorkflowBundle(randomUUID(), policy(), [W]); assert.ok(validWorkflowStartBundle(bundle));

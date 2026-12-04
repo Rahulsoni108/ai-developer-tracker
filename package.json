@@ -18,7 +18,8 @@
     "Other"
   ],
   "activationEvents": [
-    "*"
+    "*",
+    "onUri"
   ],
   "main": "./out/extension.js",
   "browser": "./out/extension.js",
@@ -177,6 +178,10 @@
       {
         "command": "ai-developer-tracker.archiveAssessmentConnection",
         "title": "AI Developer Tracker: Archive Assessment Connection"
+      },
+      {
+        "command": "ai-developer-tracker.setUpAssessment",
+        "title": "AI Developer Tracker: Set Up Assessment"
       },
       {
         "command": "ai-developer-tracker.pairAssessment",

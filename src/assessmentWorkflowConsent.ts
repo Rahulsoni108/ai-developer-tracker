@@ -3,13 +3,15 @@ import type { SecretStorage } from 'vscode';
 import type { RecordingController } from './recording';
 import { AssessmentApiError, type AssessmentAuthentication, type AssessmentServerStatus } from './assessmentApiClient';
 import { assessmentArchiveKey } from './assessmentStorage';
+import { AssessmentStartBlocked } from './assessmentStartDiagnostics';
 import { canonicalSha256 } from './canonicalJson';
-import { NATIVE_SESSION_VERSION, nativeIdentityDigest, validNativeSourceBundle, type NativeSessionIdentity, type NativeSourceBundle } from './assessmentNativeSession';
+import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
+import { nativeSessionVersion, nativeIdentityDigest, validNativeSourceBundle, type NativeIdeProvider, type NativeProvider, type NativeSessionIdentity, type NativeSourceBundle } from './assessmentNativeSession';
 import { PRIVACY_EVENT_TYPES } from './privacyFilter';
 import type { LocalEventQueue } from './localEventQueue';
 import type { ProcessingState } from './processingConsent';
 import { RailsWorkflowConsentClient, type WorkflowReceipts } from './railsWorkflowConsentClient';
-import { validWorkflowStartBundle, validWorkflowPolicy, workflowConsentNotice, WORKFLOW_CONSENT_VERSION,
+import { validWorkflowStartBundle, validWorkflowPolicy, workflowConsentNotice, workflowSourceCategories, WORKFLOW_CONSENT_VERSION,
  validWorkflowSourceBundle, type WorkflowPolicy, type WorkflowProvider, type WorkflowStartBundle, type WorkflowSourceBundle } from './assessmentWorkflowContract';
 
 type Queue = Pick<LocalEventQueue, 'getEvidenceConsent' | 'setEvidenceConsent' | 'setDisclosureConsent' | 'confirmDisclosureConsent' | 'suspendDisclosureCapture'>;
@@ -41,7 +43,7 @@ export function createWorkflowBundle(id: string, policy: WorkflowPolicy, workspa
 }
 /** No recording flag here: live capability is bound to RecordingController and never restored from disk. */
 export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
- private prepared?: { auth: AssessmentAuthentication; policy: WorkflowPolicy; workspaces: string[]; approved: boolean };
+ private prepared?: { auth: AssessmentAuthentication; policy: WorkflowPolicy; workspaces: string[]; approved: boolean; recordingId?: string };
  private live?: Live;
  private generation = 0;
  private timer?: ReturnType<typeof setTimeout>;
@@ -49,37 +51,49 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
  private readonly listener: { dispose(): void };
  constructor(private readonly recording: RecordingController, private readonly queue: Queue,
   private readonly secrets: Pick<SecretStorage, 'get' | 'store'>, private readonly client: RailsWorkflowConsentClient,
-  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string) => Promise<boolean>,
+  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string, isCurrent: () => boolean) => Promise<boolean>,
   private readonly recordProcessing: (auth: AssessmentAuthentication, state: ProcessingState) => Promise<void>,
   private readonly notice: (code: 'ready' | 'unavailable' | 'source_ready' | 'source_blocked' | 'withdrawn') => void = () => {},
   private readonly availableProviders: () => Promise<WorkflowProvider[]> = async () => ['claude', 'codex'],
   private readonly onRefreshFailure: (failure: WorkflowRefreshFailure) => void = () => {},
-  private readonly nowNs: () => bigint = () => process.hrtime.bigint()) {
-  this.listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => this.schedule(), stopped: () => this.clear(), cancelled: () => this.clear() });
+  private readonly nowNs: () => bigint = () => process.hrtime.bigint(),
+  private readonly nativeIdeProviders: () => readonly NativeIdeProvider[] = () => []) {
+  this.listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => this.schedule(), stopped: () => this.clear(),
+   cancelled: id => { if (this.prepared?.recordingId === id || this.live?.recordingId === id) { this.clear(); } } });
  }
  async prepare(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void> {
-  this.clear(); const generation = this.generation; const policy = await this.client.policy(auth, signal);
-  const available = await this.availableProviders();
-  if (!available.includes('codex')) {
-   const native = await this.client.sessionCapabilities(auth, signal);
-   if (native?.modes.native_confirmed.includes('codex')) { available.push('codex'); }
+  this.clear(); const generation = this.generation; const advertised = await this.client.policy(auth, signal);
+  const available = new Set<WorkflowProvider>((await this.availableProviders()).filter(source => source === 'codex' || source === 'claude'));
+  const nativeIde = this.nativeIdeProviders();
+  if (!available.has('codex') || nativeIde.length) {
+   const ide = nativeIde.length ? await this.client.sessionCapabilities(auth, signal, true) : undefined;
+   const native = ide ?? (available.has('codex') ? undefined : await this.client.sessionCapabilities(auth, signal));
+   if (native?.modes.native_confirmed.includes('codex')) { available.add('codex'); }
+   for (const source of nativeIde) {
+    if (ide?.modes.native_confirmed.includes(source)) { available.add(source); }
+   }
   }
-  policy.providers = policy.providers.filter(provider => available.includes(provider));
-  if (!policy.providers.length) { throw new AssessmentApiError('unavailable'); }
+  const policy: WorkflowPolicy = { ...advertised, providers: advertised.providers.filter(provider => available.has(provider)) };
+  if (!policy.providers.length) { throw new AssessmentStartBlocked('provider_unavailable', 'unavailable'); }
   if (generation !== this.generation || signal.aborted || !validWorkflowPolicy(policy, auth.connection.codingSessionId)) { throw new AssessmentApiError('cancelled'); }
   this.prepared = { auth, policy, workspaces: [...this.workspaceIds()].sort(), approved: false };
  }
  async confirmRecording(current: () => boolean): Promise<boolean> {
   const prepared = this.prepared; if (!prepared || !current()) { return false; }
+  const reviewCurrent = () => current() && prepared === this.prepared;
+  const workspaceMatches = () => canonicalSha256(prepared.workspaces) === canonicalSha256([...this.workspaceIds()].sort());
+  if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
   const accepted = await this.confirm(workflowConsentNotice(prepared.policy, prepared.auth.connection.codingSessionId,
-   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length));
-  if (!accepted || !current() || prepared !== this.prepared || canonicalSha256(prepared.workspaces) !== canonicalSha256([...this.workspaceIds()].sort())) { return false; }
+   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length), reviewCurrent);
+  if (!accepted || !reviewCurrent()) { return false; }
+  if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
   prepared.approved = true; return true;
  }
  async start(auth: AssessmentAuthentication, id: string, signal: AbortSignal): Promise<AssessmentServerStatus> {
   const prepared = this.prepared; const generation = this.generation;
   if (!prepared?.approved || canonicalSha256(auth) !== canonicalSha256(prepared.auth)
    || canonicalSha256(prepared.workspaces) !== canonicalSha256([...this.workspaceIds()].sort())) { throw new AssessmentApiError('consent_required'); }
+  prepared.recordingId = id;
   const bundle = createWorkflowBundle(id, prepared.policy, prepared.workspaces);
   if (!validWorkflowStartBundle(bundle)) { throw new AssessmentApiError('protocol'); }
   const ledger: Ledger = { credentialDigest: this.digest(auth), bundle, policy: prepared.policy, locallyRevoked: false };
@@ -89,6 +103,7 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   await this.persist(auth, result, ledger.policy);
   if (result.state !== 'active' || generation !== this.generation || signal.aborted) { throw new AssessmentApiError('consent_required'); }
   await this.confirmReceipts(result, requestedAt);
+  if (generation !== this.generation || signal.aborted) { throw new AssessmentApiError('cancelled'); }
   this.live = { auth, recordingId: id, ledger, confirmedAt: requestedAt }; this.notice('ready');
   return result.status;
  }
@@ -105,33 +120,38 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
    && Number(this.nowNs() - this.live.confirmedAt) / 1000000 < AUTHORIZATION_FRESHNESS_MS
    && canonicalSha256([...this.workspaceIds()].sort()) === canonicalSha256(this.live.ledger.bundle.intent.approved_workspace_ids);
  }
- enroll(provider: WorkflowProvider, sourceId: string, workspaceId: string): Promise<string> { return this.enrollSource(provider, sourceId, workspaceId); }
- async supportsNative(): Promise<boolean> {
+ enroll(provider: 'codex' | 'claude', sourceId: string, workspaceId: string): Promise<string> { return this.enrollSource(provider, sourceId, workspaceId); }
+ async supportsNative(source: NativeProvider = 'codex'): Promise<boolean> {
   const live = this.live;
-  if (!live || !this.permits(live.recordingId, 'codex')) { return false; }
-  const capability = await this.client.sessionCapabilities(live.auth, AbortSignal.timeout(10000));
-  return !!capability && this.live === live && this.permits(live.recordingId, 'codex');
+  if (!live || !this.permits(live.recordingId, source)) { return false; }
+  const capability = await this.client.sessionCapabilities(live.auth, AbortSignal.timeout(10000), source !== 'codex');
+  return !!capability?.modes.native_confirmed.includes(source) && this.live === live && this.permits(live.recordingId, source);
  }
- async enrollNative(identity: NativeSessionIdentity, confirm: (notice: string) => Promise<boolean>): Promise<string | undefined> {
+ async enrollNative(identity: NativeSessionIdentity, confirm: (notice: string) => Promise<boolean>, source: NativeProvider = 'codex'): Promise<string | undefined> {
   const live = this.live; const generation = this.generation;
-  if (!live || !live.ledger.bundle.intent.approved_workspace_ids.includes(identity.workspaceId) || !await this.supportsNative()) { throw new AssessmentApiError('unavailable'); }
+  if (!live || !live.ledger.bundle.intent.approved_workspace_ids.includes(identity.workspaceId) || !await this.supportsNative(source)) { throw new AssessmentApiError('unavailable'); }
+  if (this.live !== live || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
   const policy = live.ledger.policy.processor_policy;
-  const accepted = await confirm(`Connect only this verified native Codex assessment session (ending ${identity.sourceSessionId.slice(-8)}, created ${identity.createdAt})? `
+  const provider = DISCLOSURE_SOURCE_LABELS[source];
+  const activity = source === 'codex' ? 'prompts, visible replies and tool activity' : 'prompts and visible replies';
+  const accepted = await confirm(`Connect only this verified native ${provider} assessment session (ending ${identity.sourceSessionId.slice(-8)}, created ${identity.createdAt})? `
    + 'Confirm that this exact conversation belongs to your current assessment workspace. Only activity appended after authorization will be captured; previous history, unrelated chats and private reasoning are excluded. '
-   + `This separately approves local prompt/visible-response/tool capture, scoped uploads to ${new URL(live.auth.connection.apiOrigin).hostname}, recruiter review, and external assessment evaluation by ${policy.processor.name} (${policy.processor_scope.model}) for this one session. `
+   + `This separately approves local capture of ${activity}, scoped uploads to ${new URL(live.auth.connection.apiOrigin).hostname}, recruiter review, and external assessment evaluation by ${policy.processor.name} (${policy.processor_scope.model}) for this one session. `
    + `Reports are retained for ${policy.terms.report_retention_days} days. Disclosure withdrawal is prospective; processing withdrawal blocks undispatched work and does not delete already processed data. Declining makes no grant.`);
   if (!accepted) { return undefined; }
-  if (this.live !== live || generation !== this.generation || !this.permits(live.recordingId, 'codex')) { throw new AssessmentApiError('cancelled'); }
-  return this.enrollSource('codex', identity.sourceSessionId, identity.workspaceId, identity);
+  if (this.live !== live || generation !== this.generation || !this.permits(live.recordingId, source)) { throw new AssessmentApiError('cancelled'); }
+  return this.enrollSource(source, identity.sourceSessionId, identity.workspaceId, { ...identity, provider: source });
  }
- private enrollSource(provider: WorkflowProvider, sourceId: string, workspaceId: string, native?: NativeSessionIdentity): Promise<string> {
+ private enrollSource(provider: WorkflowProvider, sourceId: string, workspaceId: string, native?: NativeSessionIdentity & { provider: NativeProvider }): Promise<string> {
+  const live = this.live; const generation = this.generation;
+  const active = () => !!live && this.live === live && generation === this.generation && this.recording.sessionId === live.recordingId;
+  const current = () => active() && this.permits(live?.recordingId, provider);
   const operation = this.pending.then(async () => {
-   const live = this.live; const generation = this.generation;
-   if (!live || !this.permits(live.recordingId, provider) || !live.ledger.bundle.intent.approved_workspace_ids.includes(workspaceId)) { throw new AssessmentApiError('consent_required'); }
+   if (!live || !current() || !live.ledger.bundle.intent.approved_workspace_ids.includes(workspaceId)) { throw new AssessmentApiError('consent_required'); }
    const parent = await this.client.recover(live.auth, live.ledger.bundle, AbortSignal.timeout(10000));
-   if (parent.state !== 'active' || generation !== this.generation) { throw new AssessmentApiError('consent_required'); }
+   if (parent.state !== 'active' || !current()) { throw new AssessmentApiError('consent_required'); }
    const common = { local_recording_session_id: live.recordingId, upload_consent_id: parent.upload.receipt!.consent_id,
-    categories: ['ai_interactions' as const, 'tool_activity' as const], approved_workspace_ids: [workspaceId], approved_source_sessions: [{ source: provider, source_session_id: sourceId }] };
+    categories: workflowSourceCategories(provider), approved_workspace_ids: [workspaceId], approved_source_sessions: [{ source: provider, source_session_id: sourceId }] };
    const policy = live.ledger.policy.processor_policy;
    let bundle: WorkflowSourceBundle = { intent: { workflow_consent_id: live.ledger.bundle.intent.request_id, request_id: randomUUID(), source: provider, source_session_id: sourceId, workspace_id: workspaceId },
     disclosure: { ...common, request_id: randomUUID(), approval_action: 'approve_recruiter_disclosure', consent_version: 'assessment-disclosure.v1', audience: 'job_owning_recruiter', purpose: 'assessment_review' },
@@ -139,12 +159,13 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
      external_processing_permitted: true, retention_policy_version: 'assessment-report-retention.v1', processor_scope: policy.processor_scope, processing_policy_digest: policy.policy_digest } };
    // Preserve unresolved source intent, too. A lost response never authorizes capture.
    if (native) {
-    const next: NativeSourceBundle = { ...bundle, intent: { ...bundle.intent, authorization_version: NATIVE_SESSION_VERSION, connection_mode: 'native_confirmed' as const,
+    const next: NativeSourceBundle = { ...bundle, intent: { ...bundle.intent, source: native.provider, authorization_version: nativeSessionVersion(native.provider), connection_mode: 'native_confirmed' as const,
      approval_action: 'approve_native_assessment_session' as const, source_identity: { source_file_reference: native.sourceFileReference, created_at: native.createdAt }, identity_digest: '' } };
     next.intent.identity_digest = nativeIdentityDigest(live.auth.connection.codingSessionId, next); bundle = next;
    }
-   const key = this.key(live.auth, live.recordingId) + (native ? '.native.codex.' : '.source.') + sourceId;
+   const key = this.key(live.auth, live.recordingId) + (native ? `.native.${native.provider}.` : '.source.') + sourceId;
    const prior = await this.secrets.get(key);
+   if (!current()) { throw new AssessmentApiError('cancelled'); }
    if (prior) {
     if (Buffer.byteLength(prior) > 16384) { throw new AssessmentApiError('storage'); }
     const saved = JSON.parse(prior) as WorkflowSourceBundle;
@@ -156,13 +177,16 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
       || nativeIdentityDigest(live.auth.connection.codingSessionId, saved) !== saved.intent.identity_digest)) { throw new AssessmentApiError('storage'); }
     bundle = saved;
    } else { await this.secrets.store(key, JSON.stringify(bundle)); }
+   if (!current()) { throw new AssessmentApiError('cancelled'); }
    const requestedAt = process.hrtime.bigint(); const result = native ? await this.client.enrollNative(live.auth, bundle as NativeSourceBundle, AbortSignal.timeout(10000)) : await this.client.enroll(live.auth, bundle, AbortSignal.timeout(10000));
    await this.persist(live.auth, result, live.ledger.policy);
-   if (result.state !== 'active' || generation !== this.generation || !this.recording.isRecording) { throw new AssessmentApiError('consent_required'); }
-   await this.confirmReceipts(result, requestedAt); live.confirmedAt = requestedAt; this.notice('source_ready');
+   if (result.state !== 'active' || !active()) { throw new AssessmentApiError('consent_required'); }
+   await this.confirmReceipts(result, requestedAt);
+   if (!active()) { throw new AssessmentApiError('cancelled'); }
+   live.confirmedAt = requestedAt; this.notice('source_ready');
    return [result.disclosure.receipt!.consented_at, result.processing.receipt!.consented_at].sort().at(-1)!;
   });
-  this.pending = operation.catch(() => { this.notice('source_blocked'); }); return operation;
+  this.pending = operation.catch(() => { if (active()) { this.notice('source_blocked'); } }); return operation;
  }
  async revoke(auth: AssessmentAuthentication, id: string): Promise<void> {
   const ledger = await this.load(auth, id); if (!ledger) { throw new AssessmentApiError('consent_required'); }

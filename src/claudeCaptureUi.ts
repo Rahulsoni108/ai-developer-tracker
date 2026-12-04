@@ -10,6 +10,13 @@ import { ClaudeCapture, type ClaudeLaunch } from './claudeCapture';
 export const START_CLAUDE_CAPTURE_COMMAND = 'ai-developer-tracker.startClaudeCapture';
 export const REVOKE_CLAUDE_CAPTURE_COMMAND = 'ai-developer-tracker.revokeClaudeCapture';
 
+export async function findClaudeCaptureNode(): Promise<string | undefined> {
+	try {
+		const executable = (await promisify(execFile)('node', ['-p', 'process.execPath'], { timeout: 5000, maxBuffer: 16384 })).stdout.trim();
+		return isAbsolute(executable) ? executable : undefined;
+	} catch { return undefined; }
+}
+
 export interface ClaudeCapturePrompts {
 	pick(folders: readonly vscode.WorkspaceFolder[]): Promise<vscode.WorkspaceFolder | undefined>;
 	available(): Promise<string | undefined>;
@@ -22,8 +29,7 @@ const defaultPrompts: ClaudeCapturePrompts = {
 	available: async () => {
 		try {
 			await promisify(execFile)('claude', ['--version'], { timeout: 5000, maxBuffer: 16384 });
-			const nodeExecutable = (await promisify(execFile)('node', ['-p', 'process.execPath'], { timeout: 5000, maxBuffer: 16384 })).stdout.trim();
-			return isAbsolute(nodeExecutable) ? nodeExecutable : undefined;
+			return await findClaudeCaptureNode();
 		} catch { return undefined; }
 	},
 	consent: async () => (await vscode.window.showWarningMessage('Allow local Claude Code activity capture for a new assessment session?', { modal: true,
@@ -46,21 +52,22 @@ export class ClaudeCaptureUi {
 		private readonly prompts: ClaudeCapturePrompts = defaultPrompts,
 		private readonly assessmentConsent?: (recordingId: string) => boolean | undefined) {}
 	private capture?: ClaudeCapture;
-	async start(): Promise<void> {
-		if (this.disposed || this.starting || !this.recording.isRecording) { return; }
+	async start(): Promise<boolean> {
+		if (this.disposed || this.starting || !this.recording.isRecording) { return false; }
 		this.starting = true; const generation = this.generation; const session = this.recording.sessionId;
 		try {
-			const folder = await this.prompts.pick(this.files.getApprovedFolders()); if (!folder) { return; }
-			const nodeExecutable = await this.prompts.available(); if (!nodeExecutable) { this.notice('unavailable'); return; }
+			const folder = await this.prompts.pick(this.files.getApprovedFolders()); if (!folder) { return false; }
+			const nodeExecutable = await this.prompts.available(); if (!nodeExecutable) { this.notice('unavailable'); return false; }
 			const scoped = this.assessmentConsent?.(session!);
 			const accepted = scoped === undefined ? await this.prompts.consent() : scoped;
-			if (!accepted || this.disposed || generation !== this.generation || this.recording.sessionId !== session || !this.recording.isRecording) { return; }
+			if (!accepted || this.disposed || generation !== this.generation || this.recording.sessionId !== session || !this.recording.isRecording) { return false; }
 
 			if (!this.capture) { this.capture = this.createCapture(nodeExecutable); }
 			const launch = await this.capture.create(folder.uri.fsPath, createHash('sha256').update(folder.uri.toString()).digest('hex'));
-			if (this.disposed || generation !== this.generation || this.recording.sessionId !== session) { await this.capture.revoke(); return; }
+			if (this.disposed || generation !== this.generation || this.recording.sessionId !== session) { await this.capture.revoke(); return false; }
 			this.prompts.launch(launch);
-		} catch { this.notice('failed'); } finally { this.starting = false; }
+			return true;
+		} catch { this.notice('failed'); return false; } finally { this.starting = false; }
 	}
 	async revoke(): Promise<void> { ++this.generation; await this.capture?.revoke(); this.notice('revoked'); }
 	async dispose(): Promise<void> { this.disposed = true; ++this.generation; await this.capture?.dispose(); }

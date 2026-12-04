@@ -32,13 +32,17 @@ export function createEvidenceApproval(event: TrackerEvent, input: UploadPrivacy
 		|| input.exactEventDigest !== undefined || input.sessionId !== event.sessionId || !isUuid(input.sessionId)) { throw new Error(); }
 	const context = JSON.parse(serialized) as UploadPrivacyContext;
 	const keys = ['recordingActive', 'sessionId', 'approvedWorkspaceIds', 'confirmedCodexSessions', 'codexContentConsent',
-		'confirmedClaudeSessions', 'claudeContentConsent', 'verifiedToolPaths'];
-	if (Object.keys(context).some(key => !keys.includes(key)) || typeof context.codexContentConsent !== 'boolean' || context.claudeContentConsent !== undefined && typeof context.claudeContentConsent !== 'boolean'
+		'confirmedClaudeSessions', 'claudeContentConsent', 'confirmedCursorSessions', 'cursorContentConsent',
+		'confirmedCopilotSessions', 'copilotContentConsent', 'verifiedToolPaths'];
+	const optionalConsent = [context.claudeContentConsent, context.cursorContentConsent, context.copilotContentConsent];
+	const optionalSessions = [context.confirmedClaudeSessions, context.confirmedCursorSessions, context.confirmedCopilotSessions];
+	if (Object.keys(context).some(key => !keys.includes(key)) || typeof context.codexContentConsent !== 'boolean'
+		|| optionalConsent.some(consent => consent !== undefined && typeof consent !== 'boolean')
 		|| context.recordingActive !== true
 		|| !Array.isArray(context.approvedWorkspaceIds) || context.approvedWorkspaceIds.length !== 1
 		|| context.approvedWorkspaceIds[0] !== event.workspaceId
 		|| !Array.isArray(context.confirmedCodexSessions) || context.confirmedCodexSessions.length > 1
-		|| (context.confirmedClaudeSessions?.length ?? 0) > 1
+		|| optionalSessions.some(sessions => sessions !== undefined && (!Array.isArray(sessions) || sessions.length > 1))
 		|| (context.verifiedToolPaths?.length ?? 0) > 128) { throw new Error(); }
 	const filtered = new PrivacyFilter().filter(event, { ...context, resolveToolPath: (path, workspaceId) =>
 		context.verifiedToolPaths?.find(entry => entry.path === path && entry.workspaceId === workspaceId)?.relativePath });

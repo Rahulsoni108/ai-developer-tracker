@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { AssessmentApiError, type AssessmentAuthentication, type AssessmentServerStatus } from './assessmentApiClient';
 import { validConnection, validServerStatus } from './assessmentStorage';
 import { canonicalSha256 } from './canonicalJson';
-import { NATIVE_SESSION_VERSION, nativeIdentityDigest, validNativeCapabilities, validNativeSourceBundle, type NativeSessionCapabilities, type NativeSourceBundle } from './assessmentNativeSession';
+import { nativeIdentityDigest, validNativeCapabilities, validNativeSourceBundle, type NativeSessionCapabilities, type NativeSourceBundle } from './assessmentNativeSession';
 import { exactObject, parseRailsControlResponse } from './railsControlResponse';
 import { HttpsEventTransport, type UploadTransport } from './httpsEventTransport';
 import { utcTime, validConsentState, type EvidenceConsentState } from './evidenceConsent';
@@ -54,11 +54,11 @@ export class RailsWorkflowConsentClient {
 		return this.receipts(auth, await this.send(auth, '/start', 'POST', bundle, signal, false, 'start'), bundle, 'start');
 	}
 	async enroll(auth: AssessmentAuthentication, bundle: WorkflowSourceBundle, signal: AbortSignal): Promise<WorkflowReceipts> {
-		if (!validWorkflowSourceBundle(bundle)) { this.invalid('request', { operation: 'enroll', reason: 'invalid_workflow_source_bundle' }); }
+		if (!validWorkflowSourceBundle(bundle) || !['codex', 'claude'].includes(bundle.intent.source)) { this.invalid('request', { operation: 'enroll', reason: 'invalid_workflow_source_bundle' }); }
 		return this.receipts(auth, await this.send(auth, '/sources', 'POST', bundle, signal, false, 'enroll'), bundle, 'enroll');
 	}
-	async sessionCapabilities(auth: AssessmentAuthentication, signal: AbortSignal): Promise<NativeSessionCapabilities | undefined> {
-		const data = await this.send(auth, '/session_capabilities', 'GET', undefined, signal, true, 'session_capabilities');
+	async sessionCapabilities(auth: AssessmentAuthentication, signal: AbortSignal, includeIde = false): Promise<NativeSessionCapabilities | undefined> {
+		const data = await this.send(auth, includeIde ? '/session_capabilities/v2' : '/session_capabilities', 'GET', undefined, signal, true, 'session_capabilities');
 		if (data === undefined) { return undefined; }
 		if (!validNativeCapabilities(data, auth.connection.codingSessionId) || Date.parse(data.server_time) >= Date.parse(auth.connection.credentialExpiresAt!)) {
 			this.invalid('response_shape', { operation: 'session_capabilities', reason: 'invalid_native_capabilities' });
@@ -75,7 +75,7 @@ export class RailsWorkflowConsentClient {
 		const data = await this.send(auth, '/native_sources', 'POST', bundle, signal, false, 'enroll_native');
 		const required = ['authorization_version', 'connection_mode', 'identity_digest', 'authorization'];
 		if (!exactObject(data, required)
-			|| data.authorization_version !== NATIVE_SESSION_VERSION || data.connection_mode !== 'native_confirmed' || data.identity_digest !== bundle.intent.identity_digest) {
+			|| data.authorization_version !== bundle.intent.authorization_version || data.connection_mode !== 'native_confirmed' || data.identity_digest !== bundle.intent.identity_digest) {
 			const mismatches = findFieldMismatches(data, required);
 			this.invalid('response_shape', { operation: 'enroll_native', reason: 'native_source_response_mismatch', mismatchedFields: mismatches });
 		}
@@ -91,7 +91,7 @@ export class RailsWorkflowConsentClient {
 		const data = await this.send(auth, '/native_sources/status', 'POST', { workflow_consent_id: bundle.intent.workflow_consent_id, request_id: bundle.intent.request_id }, signal, false, 'recover_native');
 		const required = ['authorization_version', 'connection_mode', 'identity_digest', 'authorization'];
 		if (!exactObject(data, required)
-			|| data.authorization_version !== NATIVE_SESSION_VERSION || data.connection_mode !== 'native_confirmed' || data.identity_digest !== bundle.intent.identity_digest) {
+			|| data.authorization_version !== bundle.intent.authorization_version || data.connection_mode !== 'native_confirmed' || data.identity_digest !== bundle.intent.identity_digest) {
 			const mismatches = findFieldMismatches(data, required);
 			this.invalid('response_shape', { operation: 'recover_native', reason: 'native_status_response_mismatch', mismatchedFields: mismatches });
 		}
@@ -172,7 +172,7 @@ export class RailsWorkflowConsentClient {
 			|| !confirmations.some(s => canonicalSha256(comparable(s)) === canonicalSha256(comparable(disclosure)))) {
 			this.invalid('confirmation_identity', { operation, reason: 'confirmation_identity_mismatch' });
 		}
-		return { workflowId, state: value.state as WorkflowReceipts['state'], status, upload: { ...upload, captureClosed: upload.receipt.state === 'stopped' }, disclosure, processing, confirmations };
+		return { workflowId, state: value.state as WorkflowReceipts['state'], status, upload: { ...upload, captureClosed: upload.receipt.evidence_window.stopped_at !== undefined }, disclosure, processing, confirmations };
 	}
 	private async send(auth: AssessmentAuthentication, path: string, method: 'GET' | 'POST' | 'DELETE', body: unknown, signal: AbortSignal, optionalCapability = false, operation = 'unknown'): Promise<unknown> {
 		try {

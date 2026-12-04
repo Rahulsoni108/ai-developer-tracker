@@ -12,7 +12,7 @@ export interface NativeSessionPickItem {
 
 export type AssessmentNativeDiagnostic =
 	| 'prompt_shown'
-	| 'connect_selected'
+	| 'review_selected'
 	| 'not_now_selected'
 	| 'quiet_selected'
 	| 'prompt_dismissed'
@@ -26,6 +26,7 @@ export type AssessmentNativeDiagnostic =
 	| 'connect_ready';
 
 export interface AssessmentNativeDiscoveryOptions {
+	confirm: (notice: string) => Promise<boolean>;
 	/** Maximum candidates to show at once in a multi-session picker */
 	maxPickerItems?: number;
 	/** Injected for testing */
@@ -47,7 +48,7 @@ export interface AssessmentNativeDiscoveryConnector {
 	supportsNative?(): Promise<boolean>;
 }
 
-export const CONNECT_ACTION = 'Connect & Allow';
+export const REVIEW_ACTION = 'Review Permissions';
 export const NOT_NOW_ACTION = 'Not Now';
 export const QUIET_ACTION = "Don't Ask Again For This Assessment";
 
@@ -62,7 +63,7 @@ export class AssessmentNativeDiscovery {
 	constructor(
 		private readonly recording: Pick<RecordingController, 'isRecording' | 'sessionId' | 'addLifecycleListener'>,
 		private readonly connector: AssessmentNativeDiscoveryConnector,
-		private readonly options: AssessmentNativeDiscoveryOptions = {}
+		private readonly options: AssessmentNativeDiscoveryOptions
 	) {
 		this.lifecycleHandle = recording.addLifecycleListener({
 			prepare: async () => {},
@@ -115,8 +116,7 @@ export class AssessmentNativeDiscovery {
 		void checkAndPrompt();
 	}
 
-	buildPickItems(candidates: readonly CodexSessionRegistration[], sessionsDirectory: string): NativeSessionPickItem[] {
-		const maxItems = this.options.maxPickerItems ?? 10;
+	buildPickItems(candidates: readonly CodexSessionRegistration[], sessionsDirectory: string, maxItems = this.options.maxPickerItems ?? 10): NativeSessionPickItem[] {
 		const result: NativeSessionPickItem[] = [];
 		for (const candidate of candidates) {
 			if (result.length >= maxItems) { break; }
@@ -150,8 +150,8 @@ export class AssessmentNativeDiscovery {
 
 				const notify = this.options.notification ?? defaultNotification;
 				const response = await notify(
-					'Codex session detected for this assessment. Allow AI Developer Tracker to capture new prompts, responses and tool activity from this verified session?',
-					CONNECT_ACTION, NOT_NOW_ACTION, QUIET_ACTION
+					'Codex session detected for this assessment. Review the capture and sharing permissions for this chat?',
+					REVIEW_ACTION, NOT_NOW_ACTION, QUIET_ACTION
 				);
 
 				if (!this.recording.isRecording || this.recording.sessionId !== recordingId) { return; }
@@ -166,11 +166,11 @@ export class AssessmentNativeDiscovery {
 					this.options.onDiagnostic?.('not_now_selected');
 					return;
 				}
-				if (response !== CONNECT_ACTION) {
+				if (response !== REVIEW_ACTION) {
 					this.options.onDiagnostic?.('prompt_dismissed');
 					return;
 				} // dismissed
-				this.options.onDiagnostic?.('connect_selected');
+				this.options.onDiagnostic?.('review_selected');
 				chosenItem = item;
 			} else {
 				const picker = this.options.picker ?? defaultPicker;
@@ -181,7 +181,7 @@ export class AssessmentNativeDiscovery {
 					this.options.onDiagnostic?.('prompt_dismissed');
 					return;
 				}
-				this.options.onDiagnostic?.('connect_selected');
+				this.options.onDiagnostic?.('review_selected');
 				chosenItem = selected;
 			}
 
@@ -192,12 +192,14 @@ export class AssessmentNativeDiscovery {
 			try {
 				const sessDir = this.connector.sessionsDirectory();
 				const workspaces = this.connector.workspaces();
-				const connected = await this.connector.connect(
-					chosenItem.resolvedPath,
-					sessDir,
-					workspaces,
-					async () => true
-				);
+				const { resolvedPath, sourceFileId } = chosenItem;
+				const isCurrent = () => this.recording.isRecording && this.recording.sessionId === recordingId;
+				const connected = await this.connector.connect(resolvedPath, sessDir, workspaces, async notice => {
+					if (!isCurrent()) { return false; }
+					const confirmed = await this.options.confirm(notice);
+					if (isCurrent() && !confirmed) { this.addDeclined(recordingId, sourceFileId); }
+					return confirmed && isCurrent();
+				});
 				if (connected) {
 					this.options.onDiagnostic?.('connect_ready');
 				}
@@ -280,6 +282,6 @@ export async function defaultPicker(items: readonly NativeSessionPickItem[]): Pr
 	const vscode = await getVscode();
 	return vscode.window.showQuickPick([...items], {
 		title: 'Detected Codex sessions for this assessment',
-		placeHolder: 'Select a verified session to connect (prompts, responses and tool activity will be captured)'
+		placeHolder: 'Choose a session to review its capture and sharing permissions'
 	});
 }

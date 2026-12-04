@@ -7,7 +7,8 @@ import { isUuid } from './eventSchema';
 import { AssessmentApiError, type AssessmentConnection, type AssessmentServerStatus } from './assessmentApiClient';
 
 export const ASSESSMENT_METADATA_KEY = 'ai-developer-tracker.assessment.v1';
-export const assessmentCredentialKey = (id: string) => 'ai-developer-tracker.assessment-credential.v1.' + id;
+const CREDENTIAL_KEY_PREFIX = 'ai-developer-tracker.assessment-credential.v1.';
+export const assessmentCredentialKey = (id: string) => CREDENTIAL_KEY_PREFIX + id;
 export type AssessmentState = 'unpaired' | 'paired' | 'starting' | 'active' | 'stopping' | 'submission_pending' | 'submitted' | 'recovery' | 'error';
 export interface AssessmentMetadata {
 	version: 1; connection: AssessmentConnection; credentialId: string; phase: AssessmentState;
@@ -70,7 +71,12 @@ export function validAssessmentMetadata(raw: AssessmentMetadata): boolean {
 /** Only a fixed allowlist of connection metadata is persisted; no pairing codes, event contents or tokens. */
 export class AssessmentConnectionStore implements AssessmentStore {
 	private writes: Promise<void> = Promise.resolve();
-	constructor(private readonly state: Pick<Memento, 'get' | 'update'>, private readonly secrets: Pick<SecretStorage, 'get' | 'store'> & Partial<Pick<SecretStorage, 'delete'>>, private readonly archives?: AssessmentArchiveStorage) {}
+	constructor(private readonly state: Pick<Memento, 'get' | 'update'> & Partial<Pick<Memento, 'keys'>>, private readonly secrets: Pick<SecretStorage, 'get' | 'store'> & Partial<Pick<SecretStorage, 'delete'>>, private readonly archives?: AssessmentArchiveStorage) {}
+	private serialize<T>(operation: () => Promise<T>): Promise<T> {
+		const result = this.writes.then(operation);
+		this.writes = result.then(() => {}, () => {});
+		return result;
+	}
 	async load(): Promise<AssessmentMetadata | undefined> {
 		const raw = this.state.get<AssessmentMetadata>(ASSESSMENT_METADATA_KEY); if (raw === undefined) { return undefined; }
 		if (!validAssessmentMetadata(raw)) { throw new AssessmentApiError('storage'); }
@@ -83,37 +89,74 @@ export class AssessmentConnectionStore implements AssessmentStore {
 		const snapshot: AssessmentMetadata = { version: 1, connection: { codingSessionId, apiOrigin, uploadEndpoint, mode, ...(credentialExpiresAt ? { credentialExpiresAt } : {}) }, credentialId: value.credentialId,
 			phase: value.phase, localRecordingSessionIds: [...value.localRecordingSessionIds], submitRequestId: value.submitRequestId,
 			serverStatus: { codingSessionId, state, serverTime, ...(startedAt ? { startedAt } : {}), ...(deadline ? { deadline } : {}), localRecordingSessionIds: [...localRecordingSessionIds], ...(submission ? { submission: structuredClone(submission) } : {}) } };
-		const write = this.writes.then(async () => {
+		return this.serialize(async () => {
 			if (!validAssessmentMetadata(snapshot) || this.archives && (await this.getArchiveIndex()).archives.some(item => item.archiveId === snapshot.credentialId || item.assessmentKey === assessmentArchiveKey(snapshot.connection))) { throw new AssessmentApiError('storage'); }
 			await this.state.update(ASSESSMENT_METADATA_KEY, snapshot);
 		});
-		this.writes = write.catch(() => {}); return write;
 	}
 	getArchiveIndex(): Promise<AssessmentArchiveIndex> { return this.archives?.getAssessmentArchiveIndex() ?? Promise.resolve({ archives: [] }); }
 	archive(value: AssessmentArchive): Promise<void> {
 		const snapshot = structuredClone(value);
-		const write = this.writes.then(async () => {
+		return this.serialize(async () => {
 			if (!this.archives) { throw new AssessmentApiError('storage'); }
 			await this.archives.archiveAssessment(snapshot);
 			// The encrypted archive is the terminal marker. Never clear globalState in a
 			// second write: load() ignores this old pointer after a crash, and normal pair
 			// replaces it only after obtaining a fresh credential. No credential is deleted.
 		});
-		this.writes = write.catch(() => {}); return write;
 	}
-	async deleteCredential(id: string): Promise<void> {
-		if (this.archives && (await this.getArchiveIndex()).archives.some(item => item.archiveId === id)) { throw new AssessmentApiError('storage'); }
-		try { await this.secrets.delete?.(assessmentCredentialKey(id)); } catch {}
-		await this.state.update(assessmentCredentialKey(id), undefined);
+	async migrateLegacyCredentials(): Promise<number> {
+		let failures = 0;
+		for (const key of this.state.keys?.() ?? []) {
+			const id = key.slice(CREDENTIAL_KEY_PREFIX.length);
+			if (!key.startsWith(CREDENTIAL_KEY_PREFIX) || !isUuid(id)) { continue; }
+			try { await this.getCredential(id); }
+			catch { failures++; }
+		}
+		return failures;
 	}
-	async getCredential(id: string): Promise<string | undefined> {
-		const fromSecret = await Promise.resolve(this.secrets.get(assessmentCredentialKey(id))).catch(() => undefined);
-		if (fromSecret !== undefined) { return fromSecret; }
-		return this.state.get<string>(assessmentCredentialKey(id));
+	deleteCredential(id: string): Promise<void> {
+		return this.serialize(async () => {
+			try {
+				if (!this.secrets.delete || this.archives && (await this.getArchiveIndex()).archives.some(item => item.archiveId === id)) { throw new Error(); }
+				const key = assessmentCredentialKey(id);
+				if (this.state.get<unknown>(key) !== undefined) { await this.state.update(key, undefined); }
+				await this.secrets.delete(key);
+				if (await this.secrets.get(key) !== undefined) { throw new Error(); }
+			} catch { throw new AssessmentApiError('storage'); }
+		});
 	}
-	async putCredential(id: string, credential: string): Promise<void> {
-		try { await this.secrets.store(assessmentCredentialKey(id), credential); } catch {}
-		await this.state.update(assessmentCredentialKey(id), credential);
-		if (await this.getCredential(id) !== credential) { throw new AssessmentApiError('storage'); }
+	getCredential(id: string): Promise<string | undefined> {
+		return this.serialize(async () => {
+			try {
+				const key = assessmentCredentialKey(id);
+				let credential = await this.secrets.get(key);
+				const legacy = this.state.get<unknown>(key);
+				if (legacy !== undefined) {
+					if (credential === undefined) {
+						if (typeof legacy !== 'string' || !/^[\x21-\x7e]{1,8192}$/.test(legacy)) { throw new Error(); }
+						credential = await this.writeSecret(key, legacy);
+					}
+					if (!/^[\x21-\x7e]{1,8192}$/.test(credential)) { throw new Error(); }
+					await this.state.update(key, undefined);
+				}
+				return credential;
+			} catch { throw new AssessmentApiError('storage'); }
+		});
+	}
+	putCredential(id: string, credential: string): Promise<void> {
+		return this.serialize(async () => {
+			try {
+				const key = assessmentCredentialKey(id);
+				await this.writeSecret(key, credential);
+				if (this.state.get<unknown>(key) !== undefined) { await this.state.update(key, undefined); }
+			} catch { throw new AssessmentApiError('storage'); }
+		});
+	}
+	private async writeSecret(key: string, credential: string): Promise<string> {
+		await this.secrets.store(key, credential);
+		const verified = await this.secrets.get(key);
+		if (verified !== credential) { throw new Error(); }
+		return verified;
 	}
 }

@@ -2,18 +2,22 @@ import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { RecordingController } from '../recording';
 import { AssessmentController, type AssessmentEvidence, type AssessmentView } from '../assessmentController';
-import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, type AssessmentStore, type AssessmentMetadata } from '../assessmentStorage';
+import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, assessmentCredentialKey, type AssessmentMetadata } from '../assessmentStorage';
 import { AssessmentApiError, MockAssessmentApiClient, UnavailableAssessmentApiClient } from '../assessmentApiClient';
 import { RailsAssessmentApiClient } from '../railsAssessmentApiClient';
+import { createAssessmentSetupCommands } from '../assessmentCommands';
 
 suite('Assessment lifecycle foundation', () => {
-	let controller: AssessmentController; let recording: RecordingController; let mock: MockAssessmentApiClient; let store: AssessmentStore;
+	let controller: AssessmentController; let recording: RecordingController; let mock: MockAssessmentApiClient; let store: AssessmentConnectionStore;
 	let state: Map<string, unknown>; let secrets: Map<string, string>; let views: AssessmentView[]; let serverTime: number;
 	let recordingConsent: boolean; let uploadConsent: boolean; let recordingDialogs: number; let uploadDialogs: number;
 	let starts: number; let submits: number; let flushes: number; let disables: number;
 	let pending: number; let total: number; let missing: number; let failFlush: boolean; let evidence: AssessmentEvidence;
-	function newRecording(): void {
-		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => { recordingDialogs++; return recordingConsent; });
+	let failSecretRead: boolean; let ignoreSecretWrite: boolean;
+	function newRecording(onReview: () => void = () => {}): void {
+		recording = new RecordingController({ text: '', command: '', tooltip: '', show() {}, dispose() {} }, async () => {
+			recordingDialogs++; onReview(); return recordingConsent;
+		});
 	}
 	function newController(): void {
 		controller = new AssessmentController(mock, store, recording, evidence, async host => { assert.equal(host, 'assessment.invalid'); uploadDialogs++; return uploadConsent; },
@@ -25,9 +29,13 @@ suite('Assessment lifecycle foundation', () => {
 		state = new Map(); secrets = new Map(); views = []; serverTime = Date.parse('2030-01-01T00:00:00.000Z');
 		recordingConsent = true; uploadConsent = true; recordingDialogs = 0; uploadDialogs = 0; starts = 0; submits = 0; flushes = 0; disables = 0;
 		pending = 0; total = 0; missing = 0; failFlush = false;
+		failSecretRead = false; ignoreSecretWrite = false;
 		store = new AssessmentConnectionStore({ get: <T>(key: string, defaultValue?: T) => (state.get(key) ?? defaultValue) as T,
-			update: async (key, value) => { state.set(key, structuredClone(value)); } }, {
-			get: async key => secrets.get(key), store: async (key, value) => { secrets.set(key, value); }
+			keys: () => [...state.keys()],
+			update: async (key, value) => { if (value === undefined) { state.delete(key); } else { state.set(key, structuredClone(value)); } } }, {
+			get: async key => { if (failSecretRead) { throw new Error('Synthetic secure storage failure'); } return secrets.get(key); },
+			store: async (key, value) => { if (!ignoreSecretWrite) { secrets.set(key, value); } },
+			delete: async key => { secrets.delete(key); }
 		});
 		mock = new MockAssessmentApiClient(() => new Date(serverTime)); mock.seedInvitation('DUMMY-PAIR', '42');
 		const start = mock.startOrResume.bind(mock); mock.startOrResume = async (...args) => {
@@ -39,6 +47,106 @@ suite('Assessment lifecycle foundation', () => {
 		newRecording(); newController(); await controller.initialize();
 	});
 	teardown(async () => { await controller.dispose(); recording.dispose(); });
+
+	test('guided setup skips start on wrong code, preserves pairing on review cancel, and retries without another code', async () => {
+		await controller.dispose(); recording.dispose();
+		newRecording(() => {
+			if (!recordingConsent) { controller.reportStartPrerequisite('recording_consent_declined'); }
+		});
+		newController(); await controller.initialize();
+		const codes = [undefined, 'WRONG-CODE', ' DUMMY-PAIR '];
+		const warnings: string[] = []; const messages: string[] = [];
+		const setup = createAssessmentSetupCommands(controller, true, {
+			readCode: async options => { assert.equal(options.password, true); assert.match(options.title!, /Set Up Assessment/); return codes.shift(); },
+			confirmMock: async () => true,
+			info: message => messages.push(message),
+			warn: message => warnings.push(message),
+			recoverStart: async () => false
+		});
+		await setup.setup();
+		assert.equal(controller.hasUnfinishedConnection, false);
+		await setup.setup();
+		assert.match(warnings.at(-1)!, /Enter DEMO-ASSESSMENT/);
+		assert.equal(starts, 0);
+		assert.equal(recordingDialogs, 0);
+
+		recordingConsent = false;
+		await setup.setup();
+		assert.equal(controller.hasUnfinishedConnection, true);
+		assert.equal(starts, 0);
+		assert.equal(controller.view.deadline, undefined);
+		assert.equal(recording.isRecording, false);
+		assert.match(messages.at(-1)!, /review permissions again/);
+
+		recordingConsent = true;
+		await setup.setup();
+		assert.equal(recordingDialogs, 2);
+		assert.equal(starts, 1);
+		assert.equal(recording.isRecording, true);
+		const deadline = controller.view.deadline!;
+		assert.ok(deadline);
+		assert.match(messages.at(-1)!, /assessment is active.*Deadline/);
+		await setup.setup();
+		assert.equal(starts, 1);
+		assert.equal(controller.view.deadline, deadline);
+	});
+
+	test('guided setup on an existing connection opens only one review and respects pending submission', async () => {
+		await paired();
+		const messages: string[] = [];
+		const offers: string[] = [];
+		const setup = createAssessmentSetupCommands(controller, false, {
+			readCode: async () => assert.fail('An existing connection must skip the code prompt'),
+			confirmMock: async () => assert.fail('An existing connection must skip mock confirmation'),
+			info: message => messages.push(message),
+			offerAiChat: message => offers.push(message),
+			warn: message => assert.fail(message),
+			recoverStart: async recovery => assert.fail(recovery.message)
+		});
+		await Promise.all([setup.setup(), setup.setup()]);
+		assert.equal(recordingDialogs, 1);
+		assert.equal(starts, 1);
+		assert.deepEqual(offers.length, 1);
+		assert.match(offers[0], /Assessment is active.*Deadline/);
+		pending = 1; total = 1;
+		await controller.stopAndSubmit();
+		assert.equal(controller.view.state, 'submission_pending');
+		await setup.setup();
+		assert.equal(starts, 1);
+		assert.equal(offers.length, 1);
+		assert.match(messages.at(-1)!, /Show Assessment Status/);
+	});
+
+	test('guided setup offers a connection retry before review and starts only after a fresh check', async () => {
+		await paired();
+		const getStatus = mock.getStatus.bind(mock);
+		let statusChecks = 0;
+		mock.getStatus = async (...args) => {
+			if (++statusChecks === 1) { throw new AssessmentApiError('unavailable'); }
+			return getStatus(...args);
+		};
+		let retries = 0;
+		const setup = createAssessmentSetupCommands(controller, true, {
+			readCode: async () => assert.fail('Retry must retain the paired connection'),
+			confirmMock: async () => assert.fail('Retry must retain the paired connection'),
+			info: () => {},
+			warn: message => assert.fail(message),
+			recoverStart: async recovery => {
+				assert.equal(recovery.action, 'Retry Connection');
+				assert.match(recovery.message, /Could not reach the assessment server/);
+				assert.equal(starts, 0);
+				assert.equal(recordingDialogs, 0);
+				assert.equal(controller.view.deadline, undefined);
+				retries++;
+				return true;
+			}
+		});
+		await setup.setup();
+		assert.equal(retries, 1);
+		assert.equal(recordingDialogs, 1);
+		assert.equal(starts, 1);
+		assert.equal(controller.view.state, 'active');
+	});
 
 	test('exposes the configured Rails mode before pairing without creating a connection or sending requests', async () => {
 		await controller.dispose();
@@ -59,6 +167,62 @@ suite('Assessment lifecycle foundation', () => {
 		assert.equal(secrets.size, 1); const serialized = JSON.stringify([...state]);
 		assert.equal(serialized.includes('DUMMY-PAIR'), false); for (const value of secrets.values()) { assert.equal(serialized.includes(value), false); }
 		assert.equal(JSON.stringify(controller.view).includes('42'), false); assert.equal(recordingDialogs, 0);
+	});
+	test('migration retains the active connection and verifies stored credentials before clearing legacy state', async () => {
+		await paired();
+		const previous = structuredClone(metadata());
+		const activeKey = assessmentCredentialKey(previous.credentialId);
+		const olderId = randomUUID();
+		const olderKey = assessmentCredentialKey(olderId);
+		state.set(activeKey, secrets.get(activeKey)!);
+		secrets.delete(activeKey);
+		state.set(olderKey, 'synthetic-older-credential');
+		secrets.set(olderKey, 'synthetic-secure-credential');
+
+		failSecretRead = true;
+		assert.equal(await store.migrateLegacyCredentials(), 2);
+		assert.equal(state.has(activeKey), true);
+		assert.equal(state.has(olderKey), true);
+		await assert.rejects(store.getCredential(previous.credentialId), { code: 'storage' });
+
+		failSecretRead = false;
+		ignoreSecretWrite = true;
+		assert.equal(await store.migrateLegacyCredentials(), 1);
+		assert.equal(state.has(activeKey), true);
+		assert.equal(state.has(olderKey), false);
+		assert.equal(await store.getCredential(olderId), 'synthetic-secure-credential');
+
+		ignoreSecretWrite = false;
+		await controller.dispose(); recording.dispose(); newRecording(); newController();
+		await controller.initialize();
+		assert.equal(controller.view.state, 'paired');
+		assert.deepEqual(metadata(), previous);
+		assert.equal(state.has(activeKey), false);
+		assert.ok(secrets.has(activeKey));
+		assert.equal(await store.migrateLegacyCredentials(), 0);
+	});
+	test('unverified secure writes leave no local pairing and a fresh code can retry', async () => {
+		ignoreSecretWrite = true;
+		await controller.pair('DUMMY-PAIR');
+		assert.equal(controller.view.reason, 'storage');
+		assert.equal(controller.hasUnfinishedConnection, false);
+		assert.equal(state.size, 0);
+
+		ignoreSecretWrite = false;
+		mock.seedInvitation('FRESH-PAIR', '43');
+		await controller.pair('FRESH-PAIR');
+		assert.equal(controller.view.state, 'paired');
+		assert.equal(state.size, 1);
+	});
+	test('credential deletion clears both the secure entry and any pending legacy copy', async () => {
+		const id = randomUUID();
+		const key = assessmentCredentialKey(id);
+		state.set(key, 'synthetic-legacy-credential');
+		secrets.set(key, 'synthetic-secure-credential');
+		await store.deleteCredential(id);
+		assert.equal(state.has(key), false);
+		assert.equal(await store.getCredential(id), undefined);
+		assert.equal(await store.migrateLegacyCredentials(), 0);
 	});
 	test('rejected/unclaimed pairing never creates context or starts recording', async () => {
 		mock.seedInvitation('UNCLAIMED', '43', false); await controller.pair('UNCLAIMED');

@@ -39,9 +39,8 @@ export class AssessmentAiCaptureHealth {
 			stopped: id => { if (id === this.recordingId) { clearTimeout(this.timer); this.changed(); } }, cancelled: () => {} });
 	}
 	private started(id: string): void {
-		clearTimeout(this.timer); this.recordingId = this.isAssessment(id) ? id : undefined;
+		clearTimeout(this.timer); this.timer = undefined; this.recordingId = this.isAssessment(id) ? id : undefined;
 		this.sessions.clear(); this.readers.clear(); this.seen.clear(); this.prompts = 0; this.responses = 0; this.countsLimited = false; this.warned = false;
-		if (this.recordingId) { this.timer = setTimeout(() => this.checkMissingMessages(), 30000); this.timer.unref?.(); }
 		this.changed();
 	}
 	private get active(): boolean { return !!this.recordingId && this.recording.isRecording && this.recording.sessionId === this.recordingId && this.isAssessment(this.recordingId); }
@@ -52,6 +51,10 @@ export class AssessmentAiCaptureHealth {
 		if (!this.active || !sourceIds.length) { return; }
 		for (const id of sourceIds) { const key = `${provider}:${id}`; if (this.sessions.size < 32 || this.sessions.has(key)) { this.sessions.set(key, provider); } }
 		this.readers.set(provider, 'ready'); this.changed();
+		if (!this.timer && !this.warned && !this.prompts && !this.responses) {
+			this.timer = setTimeout(() => { this.timer = undefined; this.checkMissingMessages(); }, 30000);
+			this.timer.unref?.();
+		}
 	}
 	interrupted(provider: Provider): void {
 		if (!this.active || this.readers.get(provider) === 'interrupted') { return; }
@@ -66,6 +69,10 @@ export class AssessmentAiCaptureHealth {
 		for (const [key, source] of this.sessions) { if (source === provider && !live.has(key)) { this.sessions.delete(key); removed = true; } }
 		if (initializedSourceIds.length) { this.readerReady(provider, initializedSourceIds); }
 		else if (removed) { this.interrupted(provider); }
+	}
+	/** An approved hook-based launch becomes ready only when a persisted hook proves it is active. */
+	reconcileObserved(provider: Provider, approvedSourceIds: readonly string[]): void {
+		this.reconcile(provider, approvedSourceIds.filter(id => this.sessions.has(`${provider}:${id}`)));
 	}
 	observe(event: Readonly<TrackerEvent>): void {
 		if (!this.recordingId || event.sessionId !== this.recordingId || !this.isAssessment(event.sessionId)
@@ -85,14 +92,17 @@ export class AssessmentAiCaptureHealth {
 		this.changed();
 	}
 	checkMissingMessages(): void {
-		if (this.active && !this.warned && !this.prompts && !this.responses) { this.warned = true; this.warn(); }
+		if (this.active && this.view.state === 'ready' && !this.warned && !this.prompts && !this.responses) { this.warned = true; this.warn(); }
 	}
 	get view(): AiCaptureHealthView {
 		const readers = [...this.readers].map(([provider, state]) => ({ provider, state }));
-		const state = !this.recordingId ? 'not_connected' : !this.active ? 'stopped' : readers.some(r => r.state === 'interrupted') ? 'interrupted'
-			: readers.some(r => r.state === 'ready') ? 'ready' : readers.length ? 'initializing' : 'not_connected';
+		const state = !this.recordingId ? 'not_connected' : !this.active ? 'stopped' : readers.some(r => r.state === 'ready') ? 'ready'
+			: readers.some(r => r.state === 'interrupted') ? 'interrupted' : readers.length ? 'initializing' : 'not_connected';
 		return { state, connectedSessions: this.active ? [...this.sessions.values()].filter(provider => this.readers.get(provider) === 'ready').length : 0,
 			prompts: this.prompts, responses: this.responses, countsLimited: this.countsLimited, readers };
+	}
+	viewForSessions(recordingIds: readonly string[]): AiCaptureHealthView | undefined {
+		return this.recordingId && recordingIds.includes(this.recordingId) ? this.view : undefined;
 	}
 	private changed(): void {
 		const view = this.view; const fingerprint = JSON.stringify(view); if (fingerprint === this.lastPublished) { return; } this.lastPublished = fingerprint;

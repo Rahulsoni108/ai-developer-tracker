@@ -85,10 +85,10 @@ Details: [privacy filtering](docs/privacy-filter.md), [encrypted storage](docs/l
 
 ### Requirements
 
-- VS Code compatible with the manifest requirement `^1.140.0`, using a Node-based extension host with built-in `node:sqlite` support. This is not a web extension.
+- Desktop VS Code or Cursor with a VS Code-compatible extension API satisfying the packaged manifest requirement `^1.125.0` and a Node-based extension host with built-in `node:sqlite` support. Cursor's app version uses a separate version number; check its embedded VS Code version in **About Cursor**.
 - Node.js 24.x and npm are recommended for local development, matching the Node type definitions. No external SQLite server or native npm addon installation is required.
-- A local file workspace and working VS Code SecretStorage. Remote/virtual workspaces and platform-specific behavior need separate verification.
-- For manual AI capture: a compatible Codex installation, or Claude Code supporting the mechanisms described in [Claude integration](docs/claude-code-integration.md). Claude capture also requires Node.js on VS Code's PATH.
+- A local file workspace and working extension SecretStorage. Remote/virtual workspaces and platform-specific behavior need separate verification.
+- For manual AI capture: a compatible Codex installation, or Claude Code supporting the mechanisms described in [Claude integration](docs/claude-code-integration.md). Claude capture also requires Node.js on the editor's PATH.
 - For the full automated suite: a desktop test environment, local IPC/HTTPS socket permissions, and `openssl` on PATH supporting `req -addext` for the temporary HTTPS test certificate.
 
 Automated AI/assessment tests need no Claude subscription or real backend. The test runner may download VS Code when its runtime is not cached.
@@ -158,16 +158,17 @@ Command Palette titles and IDs match `package.json`.
 | AI Developer Tracker: Show Local Queue Health | `ai-developer-tracker.showQueueHealth` | Display pending counts, storage usage and recovery health. |
 | AI Developer Tracker: Show Recorded Event Summary | `ai-developer-tracker.showRecordedEventSummary` | Show event-type counts for the latest non-cancelled session's retained pending events. |
 | AI Developer Tracker: Archive Assessment Connection | `ai-developer-tracker.archiveAssessmentConnection` | Stop/drain and archive locally; preserve old evidence and credentials, then allow fresh pairing. Does not submit. |
+| AI Developer Tracker: Set Up Assessment | `ai-developer-tracker.setUpAssessment` | Pair if needed, then review permissions and start in the same flow. |
 | AI Developer Tracker: Pair Assessment | `ai-developer-tracker.pairAssessment` | Pair with configured trusted Rails HTTPS origin, or explicit local mock. |
 | AI Developer Tracker: Launch Assessment AI Session | `ai-developer-tracker.launchAssessmentAiSession` | Launch supported tracked Codex/Claude sessions under this recording’s explicit workflow scope. |
-| AI Developer Tracker: Connect Current AI Chat | `ai-developer-tracker.connectCurrentAiChat` | Select/verify one native Codex record, explicitly authorize it and capture only future activity. Requires the new Rails capability; no silent grant or history import. |
+| AI Developer Tracker: Connect Current AI Chat | `ai-developer-tracker.connectCurrentAiChat` | Choose a supported saved chat or a new tracked session. Saved chats require separate exact-session confirmation. |
 | AI Developer Tracker: Show Assessment AI Capture Status | `ai-developer-tracker.showAssessmentAiCaptureStatus` | Show safe reader readiness, readable-session count and current-process prompt/response observations. |
 | AI Developer Tracker: Revoke Assessment Workflow Consent | `ai-developer-tracker.revokeAssessmentWorkflowConsent` | Stop capture and withdraw workflow permissions; preserve evidence and report unconfirmed remote outcomes. |
 | AI Developer Tracker: Start Assessment | `ai-developer-tracker.startAssessment` | One explicit workflow notice; atomic Rails authorization/binding and independent purpose receipts before recording. |
 | AI Developer Tracker: Stop & Submit Assessment | `ai-developer-tracker.stopAndSubmitAssessment` | Stop/drain; keep submission pending until acknowledgments and server finalization. |
 | AI Developer Tracker: Enable Assessment Uploads | `ai-developer-tracker.enableAssessmentUploads` | Fresh upload consent for retained approved evidence; never restarts recording or recreates approvals. |
 | AI Developer Tracker: Revoke Assessment Credential | `ai-developer-tracker.revokeAssessmentCredential` | Confirmed stop/revoke; preserve pending evidence and remove the revoked SecretStorage credential. |
-| AI Developer Tracker: Show Assessment Status | `ai-developer-tracker.showAssessmentStatus` | Show lifecycle state, last server timing snapshot and safe recovery reasons. |
+| AI Developer Tracker: Show Assessment Status | `ai-developer-tracker.showAssessmentStatus` | See the official deadline, recording, AI capture and submission in one view. |
 | AI Developer Tracker: Configure Upload Endpoint | `ai-developer-tracker.configureUploadEndpoint` | Configure validated HTTPS; changes require new consent. |
 | AI Developer Tracker: Configure Upload Authentication | `ai-developer-tracker.configureUploadAuthentication` | Configure/remove a token using masked input and SecretStorage. |
 | AI Developer Tracker: Enable Uploads | `ai-developer-tracker.enableUploads` | Request destination consent and enable eligible development uploads. |
@@ -184,16 +185,15 @@ The event summary decrypts/validates inside the storage worker and returns only 
 
 1. A recruiter sends an invitation through the existing Rails application.
 2. The candidate opens the link, verifies email OTP and claims the interview on the existing Next.js website without creating an account.
-3. The candidate connects VS Code using a short-lived pairing code issued after verification.
-4. Start Assessment presents one explicit notice for recording, upload, recruiter disclosure, processing and supported assessment-launched AI sessions; Rails persists the permissions separately.
-5. The candidate clicks **Start Assessment** in VS Code.
-6. Rails authorizes the start and establishes the official deadline exactly once; reconnects/restarts must not reset it.
-7. The extension records approved workspace and AI activity through privacy filtering and encrypted storage.
-8. The candidate clicks **Stop & Submit Assessment**. Capture stops and flushes; durable event acknowledgments and server finalization are required before success. Network failure leaves submission pending.
+3. Choose **VS Code** or **Cursor** in the candidate guide. In that desktop editor, follow your organizer's installation instructions. If you received a VSIX, open **Extensions**, select the **…** menu, choose **Install from VSIX…**, and select the file. Open the assigned assessment folder in the same editor.
+4. Generate a pairing code on the verified assessment page. Choose **Open in VS Code** or **Open in Cursor** and confirm that the editor shows your assigned folder. If the link fails or opens the wrong window, open the correct folder and run **AI Developer Tracker: Set Up Assessment** from its Command Palette. Enter the short-lived, single-use code in the tracker prompt. An existing connection skips the code prompt.
+5. Confirm the folder path, server connection and available AI providers in the review. Use **Open Folder** if the wrong folder is open, **Retry Connection** if the server is unreachable, or **Check Again** after enabling a supported provider. Select **Agree & Start Assessment** only if you agree to the listed scope. Rails stores the permissions separately and establishes the official deadline once. If you close the review, run **Set Up Assessment** again in the same editor to resume.
+6. The extension records approved workspace activity. If you use AI, select **Connect AI Chat** in the active confirmation or status bar. Choose an available provider and confirm the intended saved chat or start a new tracked session. Wait for capture readiness and check the status bar counts after the first reply.
+7. Open **Assessment Status** from the status bar or Command Palette. Check the official deadline, recording, AI capture and upload progress there. Choose **Stop & Submit** when finished. A recoverable submission shows **Retry Submission**. A network failure leaves submission pending.
 
 **Submission progress and recovery:** Stop & Submit displays the current step in a progress
 notification and the status bar, ending with confirmation only after the Rails receipt is
-verified. Keep VS Code open while it runs. If an attempt cannot finish, follow the specific
+verified. Keep your editor open while it runs. If an attempt cannot finish, follow the specific
 network, upload-permission, authentication or local-storage instructions. **Retry Stop &
 Submit** always requires your explicit action and preserves the same submission request
 and evidence manifests. After reload, an incomplete submission is shown as needing recovery;
@@ -210,7 +210,7 @@ Rails R4.1A–D provides a prepared VS Code mode and server-authoritative Start 
 
 ### Try the implemented local mock
 
-Enable `ai-developer-tracker.assessment.mock.enabled` in **user settings**, reload, run Pair Assessment, accept the local-mock warning and enter the dummy code `DEMO-ASSESSMENT`. Never enter a real invitation or credential into this demo.
+Enable `ai-developer-tracker.assessment.mock.enabled` in **user settings**, reload, run **Set Up Assessment**, accept the local-mock warning and enter the dummy code `DEMO-ASSESSMENT`. Never enter a real invitation or credential into this demo.
 
 Start Assessment exercises consent and authorization states. The mock does not upload or automatically acknowledge evidence, so Stop & Submit normally remains pending after capture. The in-memory mock server does not survive reload; retained metadata fails closed rather than inventing a new session. Automated recovery tests preserve the mock server while recreating extension-side components.
 
