@@ -1,0 +1,209 @@
+import { randomUUID } from 'node:crypto';
+import * as vscode from 'vscode';
+import type { AiCaptureHealthView } from './assessmentAiCaptureHealth';
+import type { AssessmentView } from './assessmentController';
+import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
+import { describeAssessmentStart } from './assessmentStartDiagnostics';
+import { describeSubmission } from './assessmentSubmissionProgress';
+
+export const assessmentStatusActions = {
+	setup: 'Continue Setup', connect: 'Connect AI Chat', submit: 'Stop & Submit', retry: 'Retry Submission'
+} as const;
+export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
+type StatusDetail = { label: string; detail?: string };
+interface CurrentAssessment {
+	view: AssessmentView;
+	recordingId?: string;
+	capture?: AiCaptureHealthView;
+	canConnect: boolean;
+	hasConnection: boolean;
+}
+
+const readerLabels: Record<AiCaptureHealthView['readers'][number]['state'], string> = {
+	ready: 'ready', initializing: 'connecting', interrupted: 'interrupted'
+};
+function captureStatus(capture: AiCaptureHealthView | undefined, recording: boolean): StatusDetail {
+	if (!capture || capture.state === 'not_connected' || capture.state === 'stopped' && !capture.readers.length && !capture.prompts && !capture.responses) {
+		return { label: 'No AI chat connected', detail: 'AI chat capture is optional.' };
+	}
+	const labels: Record<Exclude<AiCaptureHealthView['state'], 'not_connected'>, string> = {
+		ready: 'Ready', initializing: 'Connecting', interrupted: 'Interrupted', stopped: 'Stopped'
+	};
+	const prompts = `${capture.prompts} ${capture.prompts === 1 ? 'prompt' : 'prompts'}`;
+	const replies = `${capture.responses} ${capture.responses === 1 ? 'reply' : 'replies'}`;
+	const counts = `${capture.countsLimited ? 'At least ' : ''}${prompts} and ${replies} saved locally in this editor session.`;
+	const providers = recording ? capture.readers.map(reader => `${DISCLOSURE_SOURCE_LABELS[reader.provider]} (${readerLabels[reader.state]})`).join(', ') : '';
+	const waiting = capture.state === 'ready' && !capture.prompts && !capture.responses ? ' Waiting for the first captured message.' : '';
+	return { label: recording ? labels[capture.state] : 'Stopped', detail: [providers, counts + waiting].filter(Boolean).join('\n') };
+}
+
+const deliveryLabels: Record<string, string> = {
+	waiting: 'Waiting to upload', empty: 'No batch waiting at last check', delivered: 'Evidence batches acknowledged',
+	retry: 'Uploads waiting to retry. Check your connection.', cancelled: 'Upload attempt interrupted',
+	authentication: 'Uploads paused. Assessment sign-in needs attention.', configuration: 'Uploads paused. Check your organizer’s setup.',
+	protocol: 'Uploads paused. Contact your assessment organizer.', privacy: 'Uploads paused. Check upload permission.',
+	storage: 'Uploads paused. Check local storage.'
+};
+
+function deadlineStatus(view: AssessmentView): StatusDetail {
+	if (!view.deadline) { return { label: 'Available after the assessment starts' }; }
+	const deadline = new Date(view.deadline).toLocaleString(undefined, {
+		year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'
+	});
+	return { label: deadline, detail: view.mode === 'mock' ? 'Simulated deadline.' : 'From the last verified server status.' };
+}
+
+function statusActions({ view, recordingId, canConnect, hasConnection }: CurrentAssessment, awaitingSubmission: boolean, canRetry: boolean): AssessmentStatusAction[] {
+	if (view.archiving || view.submissionInProgress || view.state === 'starting' || view.state === 'submitted') { return []; }
+	if (awaitingSubmission) { return canRetry ? ['retry'] : []; }
+	if (recordingId) { return canConnect && view.mode === 'rails' ? ['connect', 'submit'] : ['submit']; }
+	const recoverableSetup = view.state === 'recovery' && hasConnection
+		&& !['authentication', 'protocol', 'storage', 'session_ended'].includes(view.reason ?? '');
+	return view.state === 'paired' || (view.state === 'unpaired' && view.mode) || recoverableSetup ? ['setup'] : [];
+}
+
+function submissionStatus(view: AssessmentView, awaitingSubmission: boolean, submission: ReturnType<typeof describeSubmission>): StatusDetail {
+	if (view.archiving) { return { label: 'Archiving locally' }; }
+	if (submission.state === 'submitted') {
+		return { label: submission.label, detail: view.mode === 'mock' ? 'Local simulation.' : 'Server receipt verified.' };
+	}
+	if (view.submissionInProgress) {
+		return { label: submission.state === 'working' ? submission.label : 'Finishing submission', detail: 'Keep your editor open.' };
+	}
+	return awaitingSubmission ? { label: 'Needs attention', detail: submission.message } : { label: 'Not started' };
+}
+
+export function describeAssessmentOverview(current: CurrentAssessment) {
+	const { view, recordingId, capture, hasConnection } = current;
+	const recording = !!recordingId;
+	const submission = describeSubmission(view);
+	const awaitingSubmission = ['stopping', 'submission_pending'].includes(view.state)
+		|| hasConnection && ['pending', 'failed'].includes(view.lastSubmission?.status ?? '');
+	const recordingLabel = recording ? 'Recording' : view.state === 'starting' ? 'Starting'
+		: view.deadline || awaitingSubmission || view.state === 'submitted' ? 'Stopped' : 'Not started';
+	const pending = hasConnection && view.pendingEvents !== undefined ? `${view.pendingEvents} evidence events pending at last check.` : '';
+	const delivery = hasConnection && view.mode === 'rails' ? deliveryLabels[view.uploadStatus ?? ''] : '';
+	const submissionDetail = submissionStatus(view, awaitingSubmission, submission);
+	const notice = view.mode === 'mock' ? 'Local mock assessment. No evidence is uploaded.'
+		: !view.mode ? 'Configure a trusted HTTPS assessment.apiOrigin in user settings and reload to pair.' : '';
+	const recovery = !view.submissionInProgress && !awaitingSubmission && ['recovery', 'error'].includes(view.state);
+	const problem = !awaitingSubmission && view.lastStart?.status === 'failed' ? describeAssessmentStart(view.lastStart)
+		: recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'
+			: 'Assessment setup needs attention. Contact your assessment organizer if you cannot continue.' : '';
+	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
+	return {
+		notice: [notice, problem, archive].filter(Boolean).join('\n'), actions: statusActions(current, awaitingSubmission, submission.canRetry),
+		deadline: deadlineStatus(view), recording: { label: recordingLabel }, ai: captureStatus(capture, recording),
+		submission: { label: submissionDetail.label, detail: [submissionDetail.detail, delivery, pending].filter(Boolean).join('\n') }
+	};
+}
+
+/** Keep status opening observational while local assessment capture is active. */
+export function canRefreshAssessmentOverview({ view, recordingId, hasConnection }: CurrentAssessment): boolean {
+	return hasConnection && !recordingId && !view.archiving && !view.submissionInProgress && !['starting', 'active', 'submitted'].includes(view.state);
+}
+
+export function createAssessmentStatusPanel(getCurrent: () => CurrentAssessment, refresh: () => Promise<void>,
+	runAction: (action: AssessmentStatusAction) => Promise<void>) {
+	let panel: vscode.WebviewPanel | undefined;
+	let ready = false;
+	let refreshing = false;
+	let running = false;
+	function update(): void {
+		if (panel && ready && panel.visible) {
+			void panel.webview.postMessage({ ...describeAssessmentOverview(getCurrent()), refreshing, running }).then(undefined, () => {});
+		}
+	}
+	async function show(): Promise<void> {
+		if (panel) { panel.reveal(); update(); }
+		else {
+			const opened = vscode.window.createWebviewPanel('aiDeveloperTrackerAssessmentStatus', 'Assessment Status', vscode.ViewColumn.Active,
+				{ enableScripts: true, localResourceRoots: [] });
+			panel = opened;
+			opened.onDidDispose(() => { panel = undefined; ready = false; });
+			opened.onDidChangeViewState(() => update());
+			opened.webview.onDidReceiveMessage(async (message: unknown) => {
+				if (message === 'ready') { ready = true; update(); return; }
+				if (refreshing || running || typeof message !== 'string') { return; }
+				const action = describeAssessmentOverview(getCurrent()).actions.find(value => value === message);
+				if (!action) { return; }
+				running = true; update();
+				try { await runAction(action); }
+				catch { void vscode.window.showWarningMessage('The assessment action could not finish. Check the current status and try again.'); }
+				finally { running = false; update(); }
+			});
+			opened.webview.html = statusHtml();
+		}
+		if (!refreshing && !running && canRefreshAssessmentOverview(getCurrent())) {
+			refreshing = true; update();
+			try { await refresh(); } finally { refreshing = false; update(); }
+		}
+	}
+	return { update, show, dispose: () => panel?.dispose() };
+}
+
+function statusHtml(): string {
+	const nonce = randomUUID();
+	const fields = { deadline: 'Official deadline', recording: 'Recording', ai: 'AI chat capture', submission: 'Submission' };
+	return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
+<title>Assessment Status</title>
+<style nonce="${nonce}">
+	body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); }
+	main { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+	h1 { font-size: 1.5em; }
+	dl > div { display: grid; grid-template-columns: minmax(8.5rem, 1fr) 3fr; gap: 1rem; padding: 0.9rem 0; border-bottom: 1px solid var(--vscode-panel-border); }
+	dt { color: var(--vscode-descriptionForeground); }
+	dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+	.detail { color: var(--vscode-descriptionForeground); white-space: pre-line; }
+	dd p { margin: 0.35rem 0 0; }
+	#actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; }
+	button { font: inherit; padding: 0.45em 0.9em; border: 1px solid var(--vscode-contrastBorder, transparent); border-radius: 2px; color: var(--vscode-button-foreground); background: var(--vscode-button-background); cursor: pointer; }
+	button:hover { background: var(--vscode-button-hoverBackground); }
+	button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+	button:disabled { opacity: 0.6; cursor: default; }
+	#submit { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+	#submit:hover { background: var(--vscode-button-secondaryHoverBackground); }
+	@media (max-width: 380px) { dl > div { grid-template-columns: 1fr; gap: 0.35rem; } }
+</style>
+</head>
+<body><main>
+<h1>Assessment Status</h1>
+<p id="notice" class="detail" hidden></p>
+<dl>${Object.entries(fields).map(([id, title]) => `
+	<div><dt>${title}</dt><dd${id === 'submission' ? ' aria-live="polite"' : ''}><strong id="${id}-label"></strong><p id="${id}-detail" class="detail" hidden></p></dd></div>`).join('')}
+</dl>
+<div id="actions">${Object.entries(assessmentStatusActions).map(([id, label]) => `<button type="button" id="${id}" hidden>${label}</button>`).join('')}</div>
+<p id="refreshing" role="status">Loading assessment status…</p>
+</main>
+<script nonce="${nonce}">
+	const channel = acquireVsCodeApi();
+	const fields = ['deadline', 'recording', 'ai', 'submission'];
+	const actions = ['setup', 'connect', 'submit', 'retry'];
+	function setText(id, value) {
+		const element = document.getElementById(id);
+		if (element.textContent !== value) element.textContent = value;
+		element.hidden = !value;
+	}
+	for (const id of actions) document.getElementById(id).addEventListener('click', () => channel.postMessage(id));
+	window.addEventListener('message', ({ data }) => {
+		for (const id of fields) {
+			setText(id + '-label', data[id].label);
+			setText(id + '-detail', data[id].detail || '');
+		}
+		setText('notice', data.notice);
+		setText('refreshing', data.refreshing ? 'Checking server status…' : '');
+		for (const id of actions) {
+			const button = document.getElementById(id);
+			button.hidden = !data.actions.includes(id);
+			button.disabled = data.refreshing || data.running;
+		}
+	});
+	channel.postMessage('ready');
+</script>
+</body></html>`;
+}

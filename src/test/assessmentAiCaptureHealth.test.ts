@@ -47,6 +47,15 @@ suite('Assessment AI capture observations', () => {
 		await recording.start(); const event = message(); health.observe(event); health.observe(event);
 		assert.equal(health.view.prompts, 1); assert.equal(health.view.connectedSessions, 1);
 	});
+	test('only shows assessment-scoped capture counts and retains them after that recording stops', async () => {
+		await recording.start(); const id = recording.sessionId!;
+		health.observe(message());
+		assert.equal(health.viewForSessions([]), undefined);
+		assert.equal(health.viewForSessions([randomUUID()]), undefined);
+		recording.stop();
+		assert.equal(health.viewForSessions([id])?.state, 'stopped');
+		assert.equal(health.viewForSessions([id])?.prompts, 1);
+	});
 	test('unrelated recording, missing source attribution and manual development recording stay excluded', async () => {
 		approved = false; await recording.start(); health.observe(message()); assert.equal(health.view.prompts, 0);
 		recording.stop(); approved = true; await recording.start();

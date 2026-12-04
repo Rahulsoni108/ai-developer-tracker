@@ -168,7 +168,7 @@ Command Palette titles and IDs match `package.json`.
 | AI Developer Tracker: Stop & Submit Assessment | `ai-developer-tracker.stopAndSubmitAssessment` | Stop/drain; keep submission pending until acknowledgments and server finalization. |
 | AI Developer Tracker: Enable Assessment Uploads | `ai-developer-tracker.enableAssessmentUploads` | Fresh upload consent for retained approved evidence; never restarts recording or recreates approvals. |
 | AI Developer Tracker: Revoke Assessment Credential | `ai-developer-tracker.revokeAssessmentCredential` | Confirmed stop/revoke; preserve pending evidence and remove the revoked SecretStorage credential. |
-| AI Developer Tracker: Show Assessment Status | `ai-developer-tracker.showAssessmentStatus` | Show lifecycle state, last server timing snapshot and safe recovery reasons. |
+| AI Developer Tracker: Show Assessment Status | `ai-developer-tracker.showAssessmentStatus` | See the official deadline, recording, AI capture and submission in one view. |
 | AI Developer Tracker: Configure Upload Endpoint | `ai-developer-tracker.configureUploadEndpoint` | Configure validated HTTPS; changes require new consent. |
 | AI Developer Tracker: Configure Upload Authentication | `ai-developer-tracker.configureUploadAuthentication` | Configure/remove a token using masked input and SecretStorage. |
 | AI Developer Tracker: Enable Uploads | `ai-developer-tracker.enableUploads` | Request destination consent and enable eligible development uploads. |
@@ -189,7 +189,7 @@ The event summary decrypts/validates inside the storage worker and returns only 
 4. Generate a pairing code on the verified assessment page. Choose **Open in VS Code** or **Open in Cursor** and confirm that the editor shows your assigned folder. If the link fails or opens the wrong window, open the correct folder and run **AI Developer Tracker: Set Up Assessment** from its Command Palette. Enter the short-lived, single-use code in the tracker prompt. An existing connection skips the code prompt.
 5. Confirm the folder path, server connection and available AI providers in the review. Use **Open Folder** if the wrong folder is open, **Retry Connection** if the server is unreachable, or **Check Again** after enabling a supported provider. Select **Agree & Start Assessment** only if you agree to the listed scope. Rails stores the permissions separately and establishes the official deadline once. If you close the review, run **Set Up Assessment** again in the same editor to resume.
 6. The extension records approved workspace activity. If you use AI, select **Connect AI Chat** in the active confirmation or status bar. Choose an available provider and confirm the intended saved chat or start a new tracked session. Wait for capture readiness and check the status bar counts after the first reply.
-7. Run **AI Developer Tracker: Stop & Submit Assessment**. Capture stops and flushes. Success requires durable event acknowledgments and server finalization. A network failure leaves submission pending.
+7. Open **Assessment Status** from the status bar or Command Palette. Check the official deadline, recording, AI capture and upload progress there. Choose **Stop & Submit** when finished. A recoverable submission shows **Retry Submission**. A network failure leaves submission pending.
 
 **Submission progress and recovery:** Stop & Submit displays the current step in a progress
 notification and the status bar, ending with confirmation only after the Rails receipt is

@@ -48,6 +48,17 @@ suite('Assessment submission progress UX', () => {
 		assert.ok(h.warnings[0].actions.includes('Retry Stop & Submit'));
 		assert.match(formatAssessmentStatusBar(pending()), /submission needs recovery/);
 	});
+	test('a status-view submission reports steps and leaves a pending result available without a blocking notification', async () => {
+		const h = harness(pending('evidence_pending'));
+		h.setWork(async () => h.emit(pending('evidence_pending')));
+		await h.command(false);
+		assert.equal(h.calls, 1);
+		assert.equal(h.preparations, 1);
+		assert.ok(h.progress.length);
+		assert.deepEqual(h.warnings, []);
+		assert.deepEqual(h.info, []);
+		assert.equal(describeSubmission(h.controller.view).canRetry, true);
+	});
 
 	test('an explicit retry reuses the normal controller operation; dismissing a failure never retries', async () => {
 		const h = harness(pending('unavailable')); h.choices.push('Retry Stop & Submit');

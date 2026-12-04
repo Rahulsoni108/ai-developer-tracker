@@ -292,6 +292,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	activePersistence = writer;
 	const aiCaptureStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
 	aiCaptureStatus.name = 'Assessment AI capture'; aiCaptureStatus.command = AI_CAPTURE_STATUS_COMMAND;
+	const assessmentStatusChanged = new vscode.EventEmitter<void>();
 	let connectingAssessmentChat = false;
 	const captureHealth = new AssessmentAiCaptureHealth(recording, id => activeAssessment ? (activeAssessment.view.state === 'unpaired' || activeAssessment.isAssociatedSession(id)) : true,
 		view => {
@@ -303,12 +304,13 @@ export async function activate(context: vscode.ExtensionContext) {
 				: `AI capture: ${state} | ${view.prompts} prompts / ${view.responses} responses`;
 			aiCaptureStatus.tooltip = describeAiCaptureHealth(view);
 			if (view.state === 'stopped' || activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) { aiCaptureStatus.show(); } else { aiCaptureStatus.hide(); }
+			assessmentStatusChanged.fire();
 		}, () => { void vscode.window.showWarningMessage('No AI prompt or response events have been captured in this assessment recording. Use Show Assessment AI Capture Status or Connect Current AI Chat to check availability. Successful provider replies and assessment submission do not prove AI capture.'); });
 	const confirmNativeCodex = async (detail: string): Promise<boolean> => {
 		const action = 'Confirm & Connect This Session';
 		return await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, action) === action;
 	};
-	context.subscriptions.push(aiCaptureStatus, captureHealth,
+	context.subscriptions.push(aiCaptureStatus, captureHealth, assessmentStatusChanged,
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
 			const view = captureHealth.view;
 			const id = recording.sessionId;
@@ -864,6 +866,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	const assessmentDelivery = queue && assessmentApi instanceof RailsAssessmentApiClient
 		? new AssessmentEventDelivery(queue, assessmentStore, assessmentApi, status => {
 			output.appendLine('Assessment delivery status: ' + status);
+			assessmentStatusChanged.fire();
 			if (status === 'authentication') { void activeAssessment?.showStatus(); }
 		}) : undefined;
 	const workflowLifecycle: AssessmentWorkflowLifecycle | undefined = queue && assessmentApi instanceof RailsAssessmentApiClient ? {
@@ -1073,7 +1076,12 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 	await assessment.initialize();
 	if (disclosureConsent && queue) { context.subscriptions.push(new DisclosureCaptureMonitor(recording, assessment, disclosureConsent, queue, undefined, 5000, id => !!workflowLifecycle && assessment.isAssociatedSession(id))); }
-	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, async () => {
+	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, {
+		recordingId: () => recording.isRecording && recording.sessionId && assessment.isAssociatedSession(recording.sessionId) ? recording.sessionId : undefined,
+		capture: () => captureHealth.viewForSessions(assessment.associatedRecordingSessionIds),
+		canConnect: () => !!activeWorkflow,
+		onChange: assessmentStatusChanged.event
+	}, async () => {
 		const id = recording.sessionId;
 		if (recording.isRecording && id && assessment.isAssociatedSession(id) && captureHealth.view.readers.length && !interactionCounts.get(id)) {
 			void vscode.window.showWarningMessage('No AI prompt/response events were captured in this recording. Submission will continue with the evidence actually retained. Use Connect Current AI Chat for supported native sessions or the optional Launch Assessment AI Session, and wait for verified capture-ready confirmation. Use Show Recorded Event Summary to inspect counts.');

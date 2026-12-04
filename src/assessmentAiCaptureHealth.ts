@@ -101,6 +101,9 @@ export class AssessmentAiCaptureHealth {
 		return { state, connectedSessions: this.active ? [...this.sessions.values()].filter(provider => this.readers.get(provider) === 'ready').length : 0,
 			prompts: this.prompts, responses: this.responses, countsLimited: this.countsLimited, readers };
 	}
+	viewForSessions(recordingIds: readonly string[]): AiCaptureHealthView | undefined {
+		return this.recordingId && recordingIds.includes(this.recordingId) ? this.view : undefined;
+	}
 	private changed(): void {
 		const view = this.view; const fingerprint = JSON.stringify(view); if (fingerprint === this.lastPublished) { return; } this.lastPublished = fingerprint;
 		try { this.onChange(view); } catch { /* Observations never control recording. */ }

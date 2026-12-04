@@ -1,7 +1,9 @@
 import { assessmentStartRecovery, describeAssessmentStart, OPEN_ASSESSMENT_FOLDER, type AssessmentStartRecovery } from './assessmentStartDiagnostics';
 import * as vscode from 'vscode';
 import type { AssessmentController, AssessmentView } from './assessmentController';
+import { CONNECT_AI_CHAT_COMMAND, type AiCaptureHealthView } from './assessmentAiCaptureHealth';
 import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
+import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
@@ -126,7 +128,14 @@ export function formatAssessmentStatus(view: AssessmentView): string {
 	return lines.join('\n');
 }
 
-export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean,
+interface AssessmentStatusSources {
+	recordingId(): string | undefined;
+	capture(): AiCaptureHealthView | undefined;
+	canConnect(): boolean;
+	onChange: vscode.Event<void>;
+}
+
+export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean, sources: AssessmentStatusSources,
 	beforeSubmit: () => Promise<void> = async () => {}, offerAiChat?: (message: string) => void): vscode.Disposable[] {
 	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
 		readCode: options => vscode.window.showInputBox(options),
@@ -149,7 +158,21 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		info: async message => { await vscode.window.showInformationMessage(message); },
 		showStatus: async () => { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
 	});
+	const currentStatus = () => ({ view: controller.view, recordingId: sources.recordingId(), capture: sources.capture(),
+		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection });
+	const statusPanel = createAssessmentStatusPanel(currentStatus, () => controller.showStatus(), async action => {
+		if (action === 'setup') { await setup.setup(); return; }
+		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
+		if (action === 'retry') { await submit(false); return; }
+		const id = sources.recordingId();
+		const label = assessmentStatusActions.submit;
+		const confirmed = await vscode.window.showWarningMessage('Stop recording and submit this assessment?', {
+			modal: true, detail: 'This ends assessment recording and starts submission of approved evidence.'
+		}, label) === label;
+		if (confirmed && id && id === sources.recordingId() && describeAssessmentOverview(currentStatus()).actions.includes('submit')) { await submit(false); }
+	});
 	return [
+		statusPanel, controller.observeView(statusPanel.update), sources.onChange(statusPanel.update),
 		vscode.commands.registerCommand(ARCHIVE_ASSESSMENT_COMMAND, async () => {
 			let accepted = false;
 			await controller.archive(async summary => { accepted = (await vscode.window.showWarningMessage('Archive this assessment connection?', { modal: true,
@@ -165,10 +188,9 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 				detail: 'Stops local assessment recording and uploads, revokes evidence consent and the current Rails credential. Pending evidence stays encrypted and unacknowledged. This does not submit or finalize the assessment.' }, 'Revoke Credential') === 'Revoke Credential') { await controller.revokeCredential(); }
 		}),
 		vscode.commands.registerCommand(START_ASSESSMENT_COMMAND, setup.start),
-		vscode.commands.registerCommand(SUBMIT_ASSESSMENT_COMMAND, submit),
+		vscode.commands.registerCommand(SUBMIT_ASSESSMENT_COMMAND, () => submit()),
 		vscode.commands.registerCommand(ASSESSMENT_STATUS_COMMAND, async () => {
-			await controller.showStatus(); const view = controller.view;
-			void vscode.window.showInformationMessage(formatAssessmentStatus(view)); return view;
+			await statusPanel.show(); return controller.view;
 		})
 	];
 }

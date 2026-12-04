@@ -66,7 +66,7 @@ export interface SubmissionUi {
 	showStatus(): Promise<void>;
 }
 type SubmissionController = Pick<AssessmentController, 'view' | 'observeView' | 'stopAndSubmit'>;
-export function createSubmissionCommand(controller: SubmissionController, beforeSubmit: () => Promise<void>, ui: SubmissionUi): () => Promise<void> {
+export function createSubmissionCommand(controller: SubmissionController, beforeSubmit: () => Promise<void>, ui: SubmissionUi): (showResult?: boolean) => Promise<void> {
 	let inFlight: Promise<void> | undefined;
 	const perform = async (): Promise<boolean> => {
 		try {
@@ -79,11 +79,12 @@ export function createSubmissionCommand(controller: SubmissionController, before
 			return true;
 		} catch { return false; }
 	};
-	const run = (): Promise<void> => {
+	const run = (showResult = true): Promise<void> => {
 		if (inFlight) { return inFlight; }
 		const work: Promise<void> = perform().then(async completed => {
 			// A finished attempt's notification must not block a later palette retry.
 			if (inFlight === work) { inFlight = undefined; }
+			if (completed && !showResult) { return; }
 			if (!completed) {
 				// Raw exceptions may contain transport paths, credentials or provider details.
 				if (await ui.warn('The submission attempt could not finish. Check Assessment Status before retrying. No submission success is confirmed by this message; keep existing evidence and recovery information.', [status]) === status) { await ui.showStatus(); }
