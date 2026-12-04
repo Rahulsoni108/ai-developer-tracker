@@ -18,7 +18,8 @@
     "Other"
   ],
   "activationEvents": [
-    "*"
+    "*",
+    "onUri"
   ],
   "main": "./out/extension.js",
   "browser": "./out/extension.js",

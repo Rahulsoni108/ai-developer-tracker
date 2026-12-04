@@ -62,6 +62,7 @@ import { AssessmentController } from './assessmentController';
 import { AssessmentApiError, MockAssessmentApiClient, UnavailableAssessmentApiClient } from './assessmentApiClient';
 import { AssessmentConnectionStore } from './assessmentStorage';
 import { formatAssessmentStatus, registerAssessmentCommands } from './assessmentCommands';
+import { registerAssessmentSetupLink } from './assessmentSetupLink';
 import { formatAssessmentStatusBar } from './assessmentSubmissionProgress';
 
 let activeWorkflow: AssessmentWorkflowConsent | undefined;
@@ -1035,6 +1036,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			void vscode.window.showWarningMessage('No AI prompt/response events were captured in this recording. Submission will continue with the evidence actually retained. Use Connect Current AI Chat for supported native sessions or the optional Launch Assessment AI Session, and wait for verified capture-ready confirmation. Use Show Recorded Event Summary to inspect counts.');
 		}
 	}),
+		registerAssessmentSetupLink(context.extension.id),
 		...registerDisclosureCommands(assessment, disclosureConsent),
 		...registerProcessingCommands(assessment, processingConsent),
 		vscode.workspace.onDidChangeConfiguration(event => {
