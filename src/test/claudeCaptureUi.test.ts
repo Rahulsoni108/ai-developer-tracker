@@ -21,8 +21,8 @@ suite('Claude capture consent UI', () => {
 	});
 	teardown(async () => { await ui.dispose(); recording.dispose(); });
 	test('recording consent does not grant Claude consent; explicit refusal launches nothing', async () => {
-		await ui.start(); assert.equal(created, 0); assert.equal(launched, 0);
-		consent = true; await ui.start(); assert.equal(created, 1); assert.equal(launched, 1); assert.equal(recording.isRecording, true);
+		assert.equal(await ui.start(), false); assert.equal(created, 0); assert.equal(launched, 0);
+		consent = true; assert.equal(await ui.start(), true); assert.equal(created, 1); assert.equal(launched, 1); assert.equal(recording.isRecording, true);
 	});
 	test('missing Claude installation reports a safe category and never creates hooks', async () => {
 		available = false; consent = true; await ui.start(); assert.equal(created, 0); assert.deepEqual(notices, ['unavailable']);

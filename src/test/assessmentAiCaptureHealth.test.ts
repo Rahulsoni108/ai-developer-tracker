@@ -25,12 +25,23 @@ suite('Assessment AI capture observations', () => {
 		await recording.start(); health.initializing('codex');
 		assert.equal(health.view.state, 'initializing'); assert.equal(health.view.connectedSessions, 0); assert.equal(health.view.prompts, 0);
 	});
+	test('keeps a tracked Claude launch initializing until its first persisted hook', async () => {
+		await recording.start(); health.initializing('claude');
+		health.reconcileObserved('claude', [source]);
+		assert.equal(health.view.state, 'initializing');
+		health.observe(message('claude', true)); health.reconcileObserved('claude', [source]);
+		assert.equal(health.view.state, 'ready');
+		assert.equal(health.view.responses, 1);
+		health.reconcileObserved('claude', []);
+		assert.equal(health.view.state, 'interrupted');
+	});
 	test('verified reader initialization is distinct from actually observed prompt/response capture', async () => {
 		await recording.start(); health.readerReady('codex', [source]);
 		assert.equal(health.view.state, 'ready'); assert.equal(health.view.connectedSessions, 1);
 		assert.match(describeAiCaptureHealth(health.view), /no prompt or response capture has been observed/);
 		health.observe(message()); health.observe(message('codex', true));
 		assert.equal(health.view.prompts, 1); assert.equal(health.view.responses, 1);
+		assert.match(describeAiCaptureHealth(health.view), /Observed prompts: 1; observed responses: 1/);
 	});
 	test('counts only successful persisted events supplied by the pipeline and deduplicates event IDs', async () => {
 		await recording.start(); const event = message(); health.observe(event); health.observe(event);
@@ -88,8 +99,11 @@ suite('Assessment AI capture observations', () => {
 		assert.equal(health.view.state, 'stopped'); assert.equal(health.view.prompts, 1);
 		approved = false; await recording.start(); assert.equal(stopAssessmentCaptureForWorkspaceChange(recording, () => false), false); assert.equal(recording.isRecording, true);
 	});
-	test('zero-event feedback is early, bounded and independent of actual provider usage', async () => {
-		await recording.start(); health.checkMissingMessages(); health.checkMissingMessages(); assert.equal(warnings, 1);
+	test('zero-event feedback is bounded and skipping or declining AI capture stays quiet', async () => {
+		await recording.start(); health.checkMissingMessages(); assert.equal(warnings, 0);
+		health.initializing('codex'); health.checkMissingMessages(); assert.equal(warnings, 0);
+		health.cancelInitializing('codex'); health.checkMissingMessages(); assert.equal(warnings, 0);
+		health.readerReady('codex', [source]); health.checkMissingMessages(); health.checkMissingMessages(); assert.equal(warnings, 1);
 		recording.stop(); health.checkMissingMessages(); assert.equal(warnings, 1);
 		await recording.start(); health.observe(message()); health.checkMissingMessages(); assert.equal(warnings, 1);
 	});

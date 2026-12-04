@@ -18,6 +18,7 @@ interface AssessmentSetupUi {
 	confirmMock(): Promise<boolean>;
 	warn(message: string): void;
 	info(message: string): void;
+	offerAiChat?(message: string): void;
 	recoverStart(recovery: AssessmentStartRecovery): Promise<boolean>;
 }
 
@@ -75,8 +76,10 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 
 	function showActive(view: AssessmentView): void {
 		const deadline = view.deadline && new Date(view.deadline).toLocaleString();
-		ui.info((mockEnabled ? 'Local mock assessment is active.' : 'Assessment is active.')
-			+ (deadline ? ` Deadline: ${deadline}.` : ''));
+		const message = (mockEnabled ? 'Local mock assessment is active.' : 'Assessment is active.')
+			+ (deadline ? ` Deadline: ${deadline}.` : '');
+		if (!mockEnabled && ui.offerAiChat) { ui.offerAiChat(message); }
+		else { ui.info(message); }
 	}
 
 	async function setup(): Promise<void> {
@@ -91,7 +94,11 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 		if (after.state === 'active') { showActive(after); }
 	}
 
-	return { pair: () => run(() => pair('Pair Assessment')), start: () => run(() => start()), setup: () => run(setup) };
+	return { pair: () => run(() => pair('Pair Assessment')), start: () => run(async () => {
+		await start();
+		const view = controller.view;
+		if (view.state === 'active') { showActive(view); }
+	}), setup: () => run(setup) };
 }
 
 export function formatAssessmentStatus(view: AssessmentView): string {
@@ -119,12 +126,14 @@ export function formatAssessmentStatus(view: AssessmentView): string {
 	return lines.join('\n');
 }
 
-export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean, beforeSubmit: () => Promise<void> = async () => {}): vscode.Disposable[] {
+export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean,
+	beforeSubmit: () => Promise<void> = async () => {}, offerAiChat?: (message: string) => void): vscode.Disposable[] {
 	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
 		readCode: options => vscode.window.showInputBox(options),
 		confirmMock: async () => (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
 			detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) === 'Use Local Mock',
 		info: message => { void vscode.window.showInformationMessage(message); },
+		offerAiChat,
 		warn: message => { void vscode.window.showWarningMessage(message); },
 		recoverStart: async ({ message, action }) => {
 			const selected = await vscode.window.showWarningMessage(message, action);

@@ -116,8 +116,7 @@ export class AssessmentNativeDiscovery {
 		void checkAndPrompt();
 	}
 
-	buildPickItems(candidates: readonly CodexSessionRegistration[], sessionsDirectory: string): NativeSessionPickItem[] {
-		const maxItems = this.options.maxPickerItems ?? 10;
+	buildPickItems(candidates: readonly CodexSessionRegistration[], sessionsDirectory: string, maxItems = this.options.maxPickerItems ?? 10): NativeSessionPickItem[] {
 		const result: NativeSessionPickItem[] = [];
 		for (const candidate of candidates) {
 			if (result.length >= maxItems) { break; }

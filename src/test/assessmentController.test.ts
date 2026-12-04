@@ -94,21 +94,26 @@ suite('Assessment lifecycle foundation', () => {
 	test('guided setup on an existing connection opens only one review and respects pending submission', async () => {
 		await paired();
 		const messages: string[] = [];
+		const offers: string[] = [];
 		const setup = createAssessmentSetupCommands(controller, false, {
 			readCode: async () => assert.fail('An existing connection must skip the code prompt'),
 			confirmMock: async () => assert.fail('An existing connection must skip mock confirmation'),
 			info: message => messages.push(message),
+			offerAiChat: message => offers.push(message),
 			warn: message => assert.fail(message),
 			recoverStart: async recovery => assert.fail(recovery.message)
 		});
 		await Promise.all([setup.setup(), setup.setup()]);
 		assert.equal(recordingDialogs, 1);
 		assert.equal(starts, 1);
+		assert.deepEqual(offers.length, 1);
+		assert.match(offers[0], /Assessment is active.*Deadline/);
 		pending = 1; total = 1;
 		await controller.stopAndSubmit();
 		assert.equal(controller.view.state, 'submission_pending');
 		await setup.setup();
 		assert.equal(starts, 1);
+		assert.equal(offers.length, 1);
 		assert.match(messages.at(-1)!, /Show Assessment Status/);
 	});
 
