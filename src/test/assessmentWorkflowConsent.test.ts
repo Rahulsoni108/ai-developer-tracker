@@ -7,6 +7,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { canonicalSha256 } from '../canonicalJson';
 import { RecordingController } from '../recording';
 import { AssessmentController } from '../assessmentController';
+import { assessmentStartRecovery } from '../assessmentStartDiagnostics';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
@@ -167,7 +168,7 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(controller.view.state, 'active', JSON.stringify(controller.view));
   assert.deepEqual(requests, ['policy', 'session_capabilities', 'start']);
   assert.deepEqual(initial?.intent.providers, ['claude']);
-  assert.match(consentNotice ?? '', /Available AI providers for this assessment: Claude Code/);
+  assert.match(consentNotice ?? '', /AI providers ready for setup: Claude Code/);
   assert.doesNotMatch(consentNotice ?? '', /cursor|copilot/i);
  });
  test('enrolls only the current supported IDE chat after a separate v2 confirmation', async () => {
@@ -230,10 +231,17 @@ suite('Explicit workflow consent integration', () => {
   assert.equal(controller.view.state, 'paired');
  });
  test('no supported installed provider fails preflight before consent or server start', async () => {
-  const unavailable = new AssessmentWorkflowConsent(recording, queue, { get: async key => secrets.get(key), store: async (key,value) => { secrets.set(key,value); } },
-   new RailsWorkflowConsentClient(transport), () => [W], async () => { throw new Error('No consent without supported capture'); }, async () => {}, () => {}, async () => []);
-  try { await assert.rejects(unavailable.prepare(auth, AbortSignal.timeout(1000))); assert.equal(initial, undefined); assert.equal(dialogs, 0); }
-  finally { unavailable.dispose(); }
+  availableProviders = [];
+  await controller.start();
+  assert.equal(controller.view.lastStart?.step, 'provider_unavailable');
+  assert.equal(assessmentStartRecovery(controller.view.lastStart!).action, 'Check Again');
+  assert.equal(initial, undefined);
+  assert.equal(dialogs, 0);
+  assert.equal(controller.view.deadline, undefined);
+  availableProviders = ['codex'];
+  await controller.start();
+  assert.equal(dialogs, 1);
+  assert.equal(controller.view.state, 'active');
  });
  test('source retries reuse the original explicit requests without granting on a lost response', async () => {
   await controller.start(); const sourceId = randomUUID(); fail = 'sources';

@@ -60,7 +60,8 @@ suite('Assessment lifecycle foundation', () => {
 			readCode: async options => { assert.equal(options.password, true); assert.match(options.title!, /Set Up Assessment/); return codes.shift(); },
 			confirmMock: async () => true,
 			info: message => messages.push(message),
-			warn: message => warnings.push(message)
+			warn: message => warnings.push(message),
+			recoverStart: async () => false
 		});
 		await setup.setup();
 		assert.equal(controller.hasUnfinishedConnection, false);
@@ -97,7 +98,8 @@ suite('Assessment lifecycle foundation', () => {
 			readCode: async () => assert.fail('An existing connection must skip the code prompt'),
 			confirmMock: async () => assert.fail('An existing connection must skip mock confirmation'),
 			info: message => messages.push(message),
-			warn: message => assert.fail(message)
+			warn: message => assert.fail(message),
+			recoverStart: async recovery => assert.fail(recovery.message)
 		});
 		await Promise.all([setup.setup(), setup.setup()]);
 		assert.equal(recordingDialogs, 1);
@@ -108,6 +110,37 @@ suite('Assessment lifecycle foundation', () => {
 		await setup.setup();
 		assert.equal(starts, 1);
 		assert.match(messages.at(-1)!, /Show Assessment Status/);
+	});
+
+	test('guided setup offers a connection retry before review and starts only after a fresh check', async () => {
+		await paired();
+		const getStatus = mock.getStatus.bind(mock);
+		let statusChecks = 0;
+		mock.getStatus = async (...args) => {
+			if (++statusChecks === 1) { throw new AssessmentApiError('unavailable'); }
+			return getStatus(...args);
+		};
+		let retries = 0;
+		const setup = createAssessmentSetupCommands(controller, true, {
+			readCode: async () => assert.fail('Retry must retain the paired connection'),
+			confirmMock: async () => assert.fail('Retry must retain the paired connection'),
+			info: () => {},
+			warn: message => assert.fail(message),
+			recoverStart: async recovery => {
+				assert.equal(recovery.action, 'Retry Connection');
+				assert.match(recovery.message, /Could not reach the assessment server/);
+				assert.equal(starts, 0);
+				assert.equal(recordingDialogs, 0);
+				assert.equal(controller.view.deadline, undefined);
+				retries++;
+				return true;
+			}
+		});
+		await setup.setup();
+		assert.equal(retries, 1);
+		assert.equal(recordingDialogs, 1);
+		assert.equal(starts, 1);
+		assert.equal(controller.view.state, 'active');
 	});
 
 	test('exposes the configured Rails mode before pairing without creating a connection or sending requests', async () => {

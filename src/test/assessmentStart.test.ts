@@ -11,10 +11,12 @@ import { AssessmentController } from '../assessmentController';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { MockAssessmentApiClient } from '../assessmentApiClient';
 import { AsyncLocalEventQueue } from '../asyncLocalEventQueue';
+import { LocalEventQueue } from '../localEventQueue';
 import { EventPersistence } from '../eventPersistence';
 import { FileTracker } from '../fileTracker';
 import { DiffTracker } from '../diffTracker';
-import { approveRecordingWorkspaces, describeAssessmentStart, type AssessmentStartDiagnostic, type AssessmentStartStep } from '../assessmentStartDiagnostics';
+import { approveRecordingWorkspaces, assessmentStartRecovery, checkAssessmentWorkspace, describeAssessmentStart, formatAssessmentStartReview,
+	type AssessmentStartDiagnostic, type AssessmentStartStep } from '../assessmentStartDiagnostics';
 import { formatAssessmentStatus } from '../assessmentCommands';
 
 suite('Assessment production recording preparation', function () {
@@ -57,12 +59,55 @@ suite('Assessment production recording preparation', function () {
 			update: async (key, value) => { values.set(key, structuredClone(value)); } }, {
 			get: async key => secrets.get(key), store: async (key, value) => { secrets.set(key, value); }
 		}, queue);
-		assessment = new AssessmentController(api, store, recording, { flushStopped: id => drain(id), getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {} },
+		assessment = new AssessmentController(api, store, recording, {
+			validateStartWorkspace: async () => {
+				const storage = vscode.Uri.file(join(root, 'queue'));
+				await checkAssessmentWorkspace(folders, selected => LocalEventQueue.assertStorageOutsideWorkspaces(storage, selected));
+			},
+			flushStopped: id => drain(id), getStatus: ids => queue.getSessionEvidenceStatus(ids), disableDevelopmentUploads: async () => {}
+		},
 			async () => { sequence.push('upload_confirmation'); uploadDialogs++; return uploadConsent; }, () => {}, 1000, undefined, undefined,
 			value => steps.push(value));
 		await assessment.initialize(); await assessment.pair('FIRST-PAIR');
 	});
 	teardown(async () => { await assessment.dispose(); const id = recording.sessionId; recording.stop(); await drain(id); files.dispose(); diffs.dispose(); recording.dispose(); await writer.close(); await rm(root, { recursive: true, force: true }); });
+
+	test('empty, remote, missing and overlapping folders offer Open Folder before contacting Rails or asking for consent', async () => {
+		const getStatus = api.getStatus.bind(api);
+		let statusChecks = 0;
+		api.getStatus = async (...args) => { statusChecks++; return getStatus(...args); };
+		for (const [uri, step] of [
+			[undefined, 'workspace_required'],
+			[vscode.Uri.parse('vscode-remote://test/project'), 'workspace_required'],
+			[vscode.Uri.file(join(root, 'missing')), 'workspace_unavailable'],
+			[vscode.Uri.file(root), 'workspace_storage_overlap']
+		] as const) {
+			folders = uri ? [{ ...folder, uri }] : [];
+			await assessment.start();
+			const diagnostic = assessment.view.lastStart!;
+			assert.equal(diagnostic.step, step);
+			assert.equal(assessmentStartRecovery(diagnostic).action, 'Open Folder');
+			assert.equal(assessment.view.deadline, undefined);
+		}
+		assert.equal(statusChecks, 0);
+		assert.equal(starts, 0);
+		assert.deepEqual(sequence, []);
+		folders = [folder];
+		await assessment.start();
+		assert.equal(assessment.view.state, 'active');
+		assert.equal(starts, 1);
+	});
+
+	test('review shows the verified connection, local folder, server timing and permission scope', () => {
+		const notice = 'AI providers ready for setup: Codex. Review recording and uploads.';
+		const first = formatAssessmentStartReview(folders, notice);
+		assert.match(first, /Connection verified/);
+		assert.ok(first.includes(folder.uri.fsPath));
+		assert.ok(first.includes(notice));
+		assert.match(first, /timer starts after you agree and the server authorizes/);
+		const original = '2030-01-01T11:00:00.000Z';
+		assert.ok(formatAssessmentStartReview(folders, notice, original).includes(new Date(original).toLocaleString()));
+	});
 
 	test('recording confirmation proceeds through real workspace selection, storage and baselines to upload consent, Rails binding and active capture', async () => {
 		await assessment.start(); await writer.flush(); assert.equal(assessment.view.state, 'active'); assert.equal(recording.isRecording, true);

@@ -1,6 +1,6 @@
 import type { AssessmentWorkflowLifecycle } from './assessmentWorkflowConsent';
 import type { DisclosureContext } from './assessmentDisclosureConsent';
-import type { AssessmentStartDiagnostic, AssessmentStartStep } from './assessmentStartDiagnostics';
+import { AssessmentStartBlocked, type AssessmentStartDiagnostic, type AssessmentStartStep } from './assessmentStartDiagnostics';
 import { assessmentArchiveKey, type AssessmentArchive, type AssessmentArchiveIndex } from './assessmentArchive';
 import { receiptMatches, validSubmissionReceipt, type AssessmentFinalizationRequest, type FinalizationScope } from './assessmentFinalization';
 import type { AssessmentDeliveryLifecycle } from './assessmentEventDelivery';
@@ -18,6 +18,7 @@ export interface AssessmentSubmissionDiagnostic {
 	reason?: AssessmentFailure;
 }
 export interface AssessmentEvidence {
+	validateStartWorkspace?(): Promise<void>;
 	/** Seal already accepted batches while the current recording's approvals are available. */
 	prepareStopForSubmission?(localSessionId: string): void;
 	/** Stop has already happened. Drain all collectors/correlations before completing this local session. */
@@ -194,6 +195,8 @@ export class AssessmentController {
 			}
 			if (!this.metadata) { throw new AssessmentApiError('rejected'); }
 			if (['submission_pending', 'stopping', 'submitted'].includes(this.metadata.phase)) { throw new AssessmentApiError('recovery_required'); }
+			if (this.evidence.validateStartWorkspace) { await this.evidence.validateStartWorkspace(); }
+			if (this.disposed || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
 			this.startStep('credential_check'); await this.authenticate();
 			this.startStep('server_status'); await this.refresh();
 			if (this.disposed || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
@@ -213,6 +216,8 @@ export class AssessmentController {
 				// The production callback presents one explicit workflow notice; manual recording remains unchanged.
 				this.startStep('recording_consent'); await this.recording.start();
 				if (this.workflow && !this.recording.isRecording && this.metadata.serverStatus.state === 'paired' && !this.metadata.localRecordingSessionIds.length) {
+					const step = this.lastStart?.step;
+					if (step && step !== 'recording_consent' && step !== 'recording_consent_declined') { this.startStep(step, 'failed', 'consent_required'); }
 					this.consent = false; await this.save('paired'); this.set('paired', 'consent_required'); return;
 				}
 				if (!this.recording.isRecording || !this.isAssociatedSession(this.recording.sessionId!)) { throw new AssessmentApiError('consent_required'); }
@@ -588,7 +593,9 @@ export class AssessmentController {
 		if (this.disposed) { return Promise.resolve(); }
 		const operation = Promise.resolve().then(action).catch(async error => {
 			const reason: AssessmentFailure = error instanceof AssessmentApiError ? error.code : 'unavailable';
-			if (this.lastStart?.status === 'running') { this.startStep(this.lastStart.step, 'failed', reason); }
+			if (this.lastStart?.status === 'running') {
+				this.startStep(error instanceof AssessmentStartBlocked ? error.step : this.lastStart.step, 'failed', reason);
+			}
 			if (this.recording.isRecording && this.isAssociatedSession(this.recording.sessionId!)) {
 				const id = this.recording.sessionId!; this.recording.stop(); try { await this.evidence.flushStopped(id); } catch { /* Recovery remains required. */ }
 			}

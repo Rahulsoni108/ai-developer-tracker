@@ -3,6 +3,7 @@ import type { SecretStorage } from 'vscode';
 import type { RecordingController } from './recording';
 import { AssessmentApiError, type AssessmentAuthentication, type AssessmentServerStatus } from './assessmentApiClient';
 import { assessmentArchiveKey } from './assessmentStorage';
+import { AssessmentStartBlocked } from './assessmentStartDiagnostics';
 import { canonicalSha256 } from './canonicalJson';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { nativeSessionVersion, nativeIdentityDigest, validNativeSourceBundle, type NativeIdeProvider, type NativeProvider, type NativeSessionIdentity, type NativeSourceBundle } from './assessmentNativeSession';
@@ -50,7 +51,7 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
  private readonly listener: { dispose(): void };
  constructor(private readonly recording: RecordingController, private readonly queue: Queue,
   private readonly secrets: Pick<SecretStorage, 'get' | 'store'>, private readonly client: RailsWorkflowConsentClient,
-  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string) => Promise<boolean>,
+  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string, isCurrent: () => boolean) => Promise<boolean>,
   private readonly recordProcessing: (auth: AssessmentAuthentication, state: ProcessingState) => Promise<void>,
   private readonly notice: (code: 'ready' | 'unavailable' | 'source_ready' | 'source_blocked' | 'withdrawn') => void = () => {},
   private readonly availableProviders: () => Promise<WorkflowProvider[]> = async () => ['claude', 'codex'],
@@ -73,15 +74,19 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
    }
   }
   const policy: WorkflowPolicy = { ...advertised, providers: advertised.providers.filter(provider => available.has(provider)) };
-  if (!policy.providers.length) { throw new AssessmentApiError('unavailable'); }
+  if (!policy.providers.length) { throw new AssessmentStartBlocked('provider_unavailable', 'unavailable'); }
   if (generation !== this.generation || signal.aborted || !validWorkflowPolicy(policy, auth.connection.codingSessionId)) { throw new AssessmentApiError('cancelled'); }
   this.prepared = { auth, policy, workspaces: [...this.workspaceIds()].sort(), approved: false };
  }
  async confirmRecording(current: () => boolean): Promise<boolean> {
   const prepared = this.prepared; if (!prepared || !current()) { return false; }
+  const reviewCurrent = () => current() && prepared === this.prepared;
+  const workspaceMatches = () => canonicalSha256(prepared.workspaces) === canonicalSha256([...this.workspaceIds()].sort());
+  if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
   const accepted = await this.confirm(workflowConsentNotice(prepared.policy, prepared.auth.connection.codingSessionId,
-   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length));
-  if (!accepted || !current() || prepared !== this.prepared || canonicalSha256(prepared.workspaces) !== canonicalSha256([...this.workspaceIds()].sort())) { return false; }
+   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length), reviewCurrent);
+  if (!accepted || !reviewCurrent()) { return false; }
+  if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
   prepared.approved = true; return true;
  }
  async start(auth: AssessmentAuthentication, id: string, signal: AbortSignal): Promise<AssessmentServerStatus> {

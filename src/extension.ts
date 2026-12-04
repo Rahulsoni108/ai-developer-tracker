@@ -23,7 +23,8 @@ import { AssessmentProcessingConsent } from './assessmentProcessingConsent';
 import { RailsProcessingConsentClient } from './railsProcessingConsentClient';
 import { AssessmentDisclosureConsent } from './assessmentDisclosureConsent';
 import { RailsDisclosureConsentClient } from './railsDisclosureConsentClient';
-import { approveRecordingWorkspaces, describeAssessmentStart, type AssessmentStartStep } from './assessmentStartDiagnostics';
+import { approveRecordingWorkspaces, ASSESSMENT_START_APPROVAL, AssessmentStartBlocked, checkAssessmentWorkspace,
+	describeAssessmentStart, formatAssessmentStartReview, OPEN_ASSESSMENT_FOLDER, type AssessmentStartStep } from './assessmentStartDiagnostics';
 import { AssessmentEvidenceConsent } from './assessmentEvidenceConsent';
 import { RailsAssessmentApiClient } from './railsAssessmentApiClient';
 import { AssessmentEventDelivery } from './assessmentEventDelivery';
@@ -178,30 +179,40 @@ export async function activate(context: vscode.ExtensionContext) {
 	const traceRecordingStart = (step: AssessmentStartStep) => {
 		output.appendLine('Recording start prerequisite: ' + step); activeAssessment?.reportStartPrerequisite(step);
 	};
+	const validateAssessmentWorkspace = async () => {
+		const folders = await checkAssessmentWorkspace(vscode.workspace.workspaceFolders,
+			selected => LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, selected));
+		if (activeLocalData?.busy) { throw new AssessmentStartBlocked('maintenance_active', 'storage'); }
+		if (queueDegraded) { throw new AssessmentStartBlocked('storage_unavailable', 'storage'); }
+		return folders;
+	};
 	const recording: RecordingController = new RecordingController(statusBar, async (isCurrentRequest): Promise<boolean> => {
-		if (activeLocalData?.busy) {
+		const assessmentStart = activeAssessment?.workflowStartPending;
+		if (!assessmentStart && activeLocalData?.busy) {
 			traceRecordingStart('maintenance_active');
 			void vscode.window.showWarningMessage('Local data maintenance is in progress. Retry Start Recording afterward.'); return false;
 		}
-		if (queueDegraded) {
+		if (!assessmentStart && queueDegraded) {
 			traceRecordingStart('storage_unavailable');
 			void vscode.window.showErrorMessage('AI Developer Tracker cannot record because its local event queue is unavailable. Resolve the storage problem and reload the extension.');
 			return false;
 		}
-		const folders = vscode.workspace.workspaceFolders;
+		const folders = assessmentStart ? await validateAssessmentWorkspace() : vscode.workspace.workspaceFolders;
 		if (!folders?.length) {
 			traceRecordingStart('workspace_required');
 			await vscode.window.showWarningMessage('Open a workspace folder before starting recording.');
 			return false;
 		}
-		try { await LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, folders); }
-		catch {
-			traceRecordingStart('workspace_storage_overlap');
-			void vscode.window.showErrorMessage('AI Developer Tracker cannot record a workspace containing its local event queue. Open another workspace.');
-			return false;
+		if (!assessmentStart) {
+			try { await LocalEventQueue.assertStorageOutsideWorkspaces(queueStorageUri, folders); }
+			catch {
+				traceRecordingStart('workspace_storage_overlap');
+				void vscode.window.showErrorMessage('AI Developer Tracker cannot record a workspace containing its local event queue. Open another workspace.');
+				return false;
+			}
 		}
 		traceRecordingStart('recording_consent');
-		const consent = activeAssessment?.workflowStartPending ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
+		const consent = assessmentStart ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
 			'Start recording file activity in all workspace folders?',
 			{ modal: true, detail: `Folders: ${folders.map(folder => folder.name).join(', ')}\n\nFile activity metadata, initial code baselines, and incremental source-code diffs are saved locally in encrypted SQLite after privacy filtering. Captured code is sensitive. JSONL diagnostics contain safe metadata only. Sensitive/generated paths and configured size limits are excluded. Recording consent does not authorize uploads. Transmitting sanitized evidence requires separate endpoint-scoped upload consent.\n\nWhen enabled, local Codex session metadata is discovered only during recording. Associations require separate confirmation. Conversation and tool content is captured only after a separate explicit consent dialog.` },
 			'Start Recording'
@@ -830,6 +841,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		recover: (auth, ids, signal) => activeWorkflow!.recover(auth, ids, signal)
 	} : undefined;
 	const assessment = new AssessmentController(assessmentApi, assessmentStore, recording, {
+		validateStartWorkspace: async () => { await validateAssessmentWorkspace(); },
 		prepareStopForSubmission: id => activeNativeIde?.prepareStopForSubmission(id),
 		flushStopped: async id => {
 			await flushStoppedRecording(id);
@@ -878,10 +890,15 @@ export async function activate(context: vscode.ExtensionContext) {
 				output.appendLine(`${parts.join('. ')}. No response content was logged.`);
 			}),
 			() => (vscode.workspace.workspaceFolders ?? []).map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
-			async detail => await vscode.window.showWarningMessage('Agree to this assessment recording, upload, disclosure and AI-processing scope?', { modal: true,
-				detail: 'Workspace folders: ' + (vscode.workspace.workspaceFolders ?? []).map(folder => folder.name).join(', ')
-					+ '\n\nThe official timer starts when the server authorizes your first start. If the timer has already started, the original deadline still applies.\n\n'
-					+ detail }, 'Agree & Start Assessment') === 'Agree & Start Assessment',
+			async (notice, reviewCurrent) => {
+				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
+				const selected = await vscode.window.showWarningMessage('Review and start assessment', { modal: true, detail },
+					ASSESSMENT_START_APPROVAL, OPEN_ASSESSMENT_FOLDER);
+				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
+					void vscode.commands.executeCommand('vscode.openFolder');
+				}
+				return selected === ASSESSMENT_START_APPROVAL;
+			},
 			async (auth, state) => processingConsent.acceptWorkflowReceipt({ auth, localSessionIds: assessment.associatedRecordingSessionIds,
 				currentRecording: state.request.local_recording_session_id,
 				current: () => assessment.isAssociatedSession(state.request.local_recording_session_id) && !assessment.view.archiving }, state),

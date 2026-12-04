@@ -119,9 +119,9 @@ export function workflowConsentNotice(policy: WorkflowPolicy, codingSessionId: s
 	if (!validWorkflowPolicy(policy, codingSessionId) || !/^[a-zA-Z0-9.-]{1,253}$/.test(hostname)
 		|| !Number.isInteger(workspaceCount) || workspaceCount < 1 || workspaceCount > 32) { throw new Error('Workflow consent unavailable.'); }
 	const processor = policy.processor_policy;
-	return `This assessment will record file activity, initial code baselines and code changes in ${workspaceCount} approved workspace folder(s). `
+	return `AI providers ready for setup: ${policy.providers.map(provider => DISCLOSURE_SOURCE_LABELS[provider]).join(', ')}. Native chats require a separate confirmation for the selected session.\n\n`
+		+ `This assessment will record file activity, initial code baselines and code changes in ${workspaceCount} approved workspace folder(s). `
 		+ `Privacy-filtered evidence will be encrypted locally and uploaded to ${hostname}. `
-		+ `Available AI providers for this assessment: ${policy.providers.map(provider => DISCLOSURE_SOURCE_LABELS[provider]).join(', ')}. Native chats require a separate confirmation for the selected session. `
 		+ (policy.providers.includes('codex') ? 'Codex may retain plaintext transcripts in its private launch directory. Sign-in through the OS credential store may be required. ' : '')
 		+ 'Unrelated chats, previous conversation history, private reasoning and system/developer instructions are excluded. Native chats without verified assessment linkage are not automatically included.\n\n'
 		+ 'Authorized job-owning recruiters may review permitted AI interactions, code changes and tool activity for assessment review. '

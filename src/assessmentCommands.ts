@@ -1,4 +1,4 @@
-import { describeAssessmentStart } from './assessmentStartDiagnostics';
+import { assessmentStartRecovery, describeAssessmentStart, OPEN_ASSESSMENT_FOLDER, type AssessmentStartRecovery } from './assessmentStartDiagnostics';
 import * as vscode from 'vscode';
 import type { AssessmentController, AssessmentView } from './assessmentController';
 import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
@@ -18,6 +18,7 @@ interface AssessmentSetupUi {
 	confirmMock(): Promise<boolean>;
 	warn(message: string): void;
 	info(message: string): void;
+	recoverStart(recovery: AssessmentStartRecovery): Promise<boolean>;
 }
 
 export function createAssessmentSetupCommands(controller: Pick<AssessmentController, 'mode' | 'hasUnfinishedConnection' | 'view' | 'pair' | 'start'>,
@@ -61,12 +62,14 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 	}
 
 	async function start(guided = false): Promise<void> {
-		await controller.start();
-		const diagnostic = controller.view.lastStart;
-		if (guided && diagnostic?.step === 'recording_consent_declined') {
-			ui.info('Assessment is paired. Run Set Up Assessment to review permissions again when you are ready.');
-		} else if (diagnostic?.status === 'failed') {
-			ui.warn(describeAssessmentStart(diagnostic) + ' See Output → AI Developer Tracker for the prerequisite sequence.');
+		for (;;) {
+			await controller.start();
+			const diagnostic = controller.view.lastStart;
+			if (guided && diagnostic?.step === 'recording_consent_declined') {
+				ui.info('Assessment is paired. Run Set Up Assessment to review permissions again when you are ready.');
+				return;
+			}
+			if (diagnostic?.status !== 'failed' || !await ui.recoverStart(assessmentStartRecovery(diagnostic))) { return; }
 		}
 	}
 
@@ -122,7 +125,13 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		confirmMock: async () => (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
 			detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) === 'Use Local Mock',
 		info: message => { void vscode.window.showInformationMessage(message); },
-		warn: message => { void vscode.window.showWarningMessage(message); }
+		warn: message => { void vscode.window.showWarningMessage(message); },
+		recoverStart: async ({ message, action }) => {
+			const selected = await vscode.window.showWarningMessage(message, action);
+			if (selected === OPEN_ASSESSMENT_FOLDER) { await vscode.commands.executeCommand('vscode.openFolder'); }
+			if (selected === 'Show Assessment Status') { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
+			return selected === 'Retry Connection' || selected === 'Check Again';
+		}
 	});
 	const submit = createSubmissionCommand(controller, beforeSubmit, {
 		withProgress: async task => vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
