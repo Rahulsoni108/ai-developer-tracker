@@ -27,6 +27,7 @@ import { AssessmentDisclosureConsent } from './assessmentDisclosureConsent';
 import { RailsDisclosureConsentClient } from './railsDisclosureConsentClient';
 import { approveRecordingWorkspaces, ASSESSMENT_START_APPROVAL, AssessmentStartBlocked, checkAssessmentWorkspace,
 	describeAssessmentStart, formatAssessmentStartReview, OPEN_ASSESSMENT_FOLDER, type AssessmentStartStep } from './assessmentStartDiagnostics';
+import { openAssessmentFolder } from './assessmentWorkspacePicker';
 import { AssessmentEvidenceConsent } from './assessmentEvidenceConsent';
 import { RailsAssessmentApiClient } from './railsAssessmentApiClient';
 import { AssessmentEventDelivery } from './assessmentEventDelivery';
@@ -201,7 +202,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		return folders;
 	};
 	const recording: RecordingController = new RecordingController(statusBar, async (isCurrentRequest): Promise<boolean> => {
-		const assessmentStart = activeAssessment?.workflowStartPending;
+		const assessmentStart = activeAssessment?.assessmentStartPending;
 		if (!assessmentStart && activeLocalData?.busy) {
 			traceRecordingStart('maintenance_active');
 			void vscode.window.showWarningMessage('Local data maintenance is in progress. Retry Start Recording afterward.'); return false;
@@ -226,7 +227,8 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 		}
 		traceRecordingStart('recording_consent');
-		const consent = assessmentStart ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
+		const workflowConsent = assessmentStart && activeAssessment?.mode === 'rails';
+		const consent = workflowConsent ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
 			'Start recording file activity in all workspace folders?',
 			{ modal: true, detail: `Folders: ${folders.map(folder => folder.name).join(', ')}\n\nFile activity metadata, initial code baselines, and incremental source-code diffs are saved locally in encrypted SQLite after privacy filtering. Captured code is sensitive. JSONL diagnostics contain safe metadata only. Sensitive/generated paths and configured size limits are excluded. Recording consent does not authorize uploads. Transmitting sanitized evidence requires separate endpoint-scoped upload consent.\n\nWhen enabled, local Codex session metadata is discovered only during recording. Associations require separate confirmation. Conversation and tool content is captured only after a separate explicit consent dialog.` },
 			'Start Recording'
@@ -930,12 +932,14 @@ export async function activate(context: vscode.ExtensionContext) {
 			}),
 			() => (vscode.workspace.workspaceFolders ?? []).map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
 			async (notice, reviewCurrent, canIncludeAi) => {
-				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
+				const folders = vscode.workspace.workspaceFolders;
+				if (folders?.length !== 1) { throw new AssessmentStartBlocked('workspace_changed'); }
+				const detail = formatAssessmentStartReview(folders[0], notice, assessment.view.deadline);
 				const actions = canIncludeAi ? [ASSESSMENT_START_APPROVAL, WORKSPACE_ONLY_APPROVAL] : [ASSESSMENT_START_APPROVAL];
 				const selected = await vscode.window.showWarningMessage(assessment.view.deadline ? 'Review and resume recording' : 'Review and start assessment', { modal: true, detail },
 					...actions, OPEN_ASSESSMENT_FOLDER);
 				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
-					void vscode.commands.executeCommand('vscode.openFolder');
+					await openAssessmentFolder();
 				}
 				return selected === WORKSPACE_ONLY_APPROVAL ? 'workspace_only' : selected === ASSESSMENT_START_APPROVAL;
 			},

@@ -72,7 +72,7 @@ suite('Assessment production recording preparation', function () {
 	});
 	teardown(async () => { await assessment.dispose(); const id = recording.sessionId; recording.stop(); await drain(id); files.dispose(); diffs.dispose(); recording.dispose(); await writer.close(); await rm(root, { recursive: true, force: true }); });
 
-	test('empty, remote, missing and overlapping folders offer Open Folder before contacting Rails or asking for consent', async () => {
+	test('empty, remote, missing and overlapping folders offer Open Assessment Folder before contacting Rails or asking for consent', async () => {
 		const getStatus = api.getStatus.bind(api);
 		let statusChecks = 0;
 		api.getStatus = async (...args) => { statusChecks++; return getStatus(...args); };
@@ -86,7 +86,7 @@ suite('Assessment production recording preparation', function () {
 			await assessment.start();
 			const diagnostic = assessment.view.lastStart!;
 			assert.equal(diagnostic.step, step);
-			assert.equal(assessmentStartRecovery(diagnostic).action, 'Open Folder');
+			assert.equal(assessmentStartRecovery(diagnostic).action, 'Open Assessment Folder');
 			assert.equal(assessment.view.deadline, undefined);
 		}
 		assert.equal(statusChecks, 0);
@@ -98,15 +98,43 @@ suite('Assessment production recording preparation', function () {
 		assert.equal(starts, 1);
 	});
 
+	test('multi-root start skips consent and authorization until only the chosen folder is open', async () => {
+		const unrelated = { uri: vscode.Uri.file(join(root, 'unrelated')), name: 'unrelated', index: 1 };
+		const unrelatedFile = vscode.Uri.joinPath(unrelated.uri, 'note.ts');
+		await mkdir(unrelated.uri.fsPath);
+		await writeFile(unrelatedFile.fsPath, 'export const unrelated = true;\n');
+		folders = [folder, unrelated];
+
+		await assessment.start();
+		const diagnostic = assessment.view.lastStart!;
+		assert.equal(diagnostic.step, 'workspace_selection_required');
+		assert.equal(assessmentStartRecovery(diagnostic).action, 'Open Assessment Folder');
+		assert.equal(recording.isRecording, false);
+		assert.deepEqual(sequence, []);
+		assert.deepEqual(files.getApprovedFolders(), []);
+
+		folders = [folder];
+		await assessment.start();
+		await diffs.flush(); await writer.flush();
+		assert.equal(assessment.view.state, 'active');
+		assert.deepEqual(files.getApprovedFolders(), [folder]);
+		assert.equal(files.getFileContext(unrelatedFile), undefined);
+		assert.deepEqual(files.getEligibleFiles().map(file => file.relativePath), ['app.ts']);
+		const events = await queue.getPending(100);
+		assert.ok(events.length > 0);
+		assert.ok(events.every(event => event.workspaceId === workspaceId()));
+	});
+
 	test('review shows the verified connection, local folder, server timing and permission scope', () => {
 		const notice = 'AI providers ready for setup: Codex. Review recording and uploads.';
-		const first = formatAssessmentStartReview(folders, notice);
+		const first = formatAssessmentStartReview(folder, notice);
 		assert.match(first, /Connection verified/);
+		assert.match(first, /Only this folder is approved for recording/);
 		assert.ok(first.includes(folder.uri.fsPath));
 		assert.ok(first.includes(notice));
 		assert.match(first, /timer starts after you agree and the server authorizes/);
 		const original = '2030-01-01T11:00:00.000Z';
-		assert.ok(formatAssessmentStartReview(folders, notice, original).includes(new Date(original).toLocaleString()));
+		assert.ok(formatAssessmentStartReview(folder, notice, original).includes(new Date(original).toLocaleString()));
 	});
 
 	test('recording confirmation proceeds through real workspace selection, storage and baselines to upload consent, Rails binding and active capture', async () => {

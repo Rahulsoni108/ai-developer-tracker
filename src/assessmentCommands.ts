@@ -6,6 +6,7 @@ import { createSubmissionCommand, describeArchivedSubmission, describeSubmission
 import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 import { validOrigin } from './evidenceApproval';
+import { openAssessmentFolder } from './assessmentWorkspacePicker';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
 export const SET_UP_ASSESSMENT_COMMAND = 'ai-developer-tracker.setUpAssessment';
@@ -20,6 +21,7 @@ interface AssessmentSetupUi {
 	readCode(options: vscode.InputBoxOptions): Thenable<string | undefined>;
 	confirmMock(): Promise<boolean>;
 	configureServer?(): Promise<void>;
+	prepareWorkspace?(): Promise<boolean>;
 	warn(message: string): void;
 	info(message: string): void;
 	offerAiChat?(message: string): void;
@@ -106,6 +108,7 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 		if (before.captureRecovery === 'submit' || before.captureRecovery === 'blocked') {
 			ui.info('Open Show Assessment Status to check the current assessment and its next action.'); return;
 		}
+		if (ui.prepareWorkspace && !await ui.prepareWorkspace()) { return; }
 		if ((!controller.hasUnfinishedConnection || controller.canReconnect) && !await pair('Set Up Assessment')) { return; }
 		await start(true);
 		const after = controller.view;
@@ -160,6 +163,11 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 	beforeSubmit: () => Promise<void> = async () => {}, offerAiChat?: (message: string) => void): vscode.Disposable[] {
 	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
 		readCode: options => vscode.window.showInputBox(options),
+		prepareWorkspace: async () => {
+			if ((vscode.workspace.workspaceFolders?.length ?? 0) < 2) { return true; }
+			await openAssessmentFolder();
+			return false;
+		},
 		configureServer: async () => {
 			const value = await vscode.window.showInputBox({
 				title: 'Set the assessment server',
@@ -182,7 +190,7 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		warn: message => { void vscode.window.showWarningMessage(message); },
 		recoverStart: async ({ message, action }) => {
 			const selected = await vscode.window.showWarningMessage(message, action);
-			if (selected === OPEN_ASSESSMENT_FOLDER) { await vscode.commands.executeCommand('vscode.openFolder'); }
+			if (selected === OPEN_ASSESSMENT_FOLDER) { await openAssessmentFolder(); }
 			if (selected === 'Show Assessment Status') { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
 			return selected === 'Retry Connection';
 		}

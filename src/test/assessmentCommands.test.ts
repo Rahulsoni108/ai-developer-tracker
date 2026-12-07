@@ -30,6 +30,23 @@ suite('Assessment VS Code commands', () => {
 		await commands.setup();
 		assert.equal(prompts, 1);
 	});
+	test('guided setup stops in the original multi-root window before reading a pairing code', async () => {
+		const controller = {
+			mode: 'rails' as const, hasUnfinishedConnection: false, canReconnect: false,
+			view: { state: 'unpaired' as const, uploadConsent: false },
+			pair: async () => assert.fail('Pairing belongs in the selected folder window'),
+			start: async () => assert.fail('Starting belongs in the selected folder window'),
+		};
+		let selections = 0;
+		const commands = createAssessmentSetupCommands(controller, false, {
+			prepareWorkspace: async () => { selections++; return false; },
+			readCode: () => assert.fail('Must not ask for a code in the multi-root window'),
+			confirmMock: async () => false,
+			info: () => {}, warn: () => {}, recoverStart: async () => false,
+		});
+		await commands.setup();
+		assert.equal(selections, 1);
+	});
 	test('registers assessment and archive commands and defaults to an unpaired non-recording state without a backend', async function () {
 		this.timeout(15000);
 		const findStatusTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>

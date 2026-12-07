@@ -123,7 +123,7 @@ export class AssessmentController {
 			&& !metadata.localRecordingSessionIds.length && !metadata.serverStatus.localRecordingSessionIds.length
 			&& !this.archiving && !this.recording.isRecording && !this.recording.isStarting;
 	}
-	get workflowStartPending(): boolean { return this.starting && !!this.workflow && this.api.mode === 'rails'; }
+	get assessmentStartPending(): boolean { return this.starting; }
 	get pendingSubmissionRequestId(): string | undefined {
 		return this.hasSubmissionIntent && !this.archiving ? this.metadata?.submitRequestId : undefined;
 	}
