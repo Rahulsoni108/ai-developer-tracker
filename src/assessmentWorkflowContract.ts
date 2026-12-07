@@ -5,7 +5,10 @@ import { exactObject } from './railsControlResponse';
 import { DISCLOSURE_SOURCE_LABELS, validDisclosureRequest, type DisclosureCategory, type DisclosureRequest } from './assessmentDisclosure';
 import { validConsentRequest, type EvidenceConsentRequest } from './evidenceConsent';
 import { validProcessingRequest, type ProcessingRequest } from './processingConsent';
+import { PRIVACY_EVENT_TYPES } from './privacyFilter';
 
+export const WORKSPACE_UPLOAD_EVENT_TYPES = PRIVACY_EVENT_TYPES.filter(type => type.startsWith('file.'));
+export const WORKSPACE_ONLY_APPROVAL = 'Agree & Start (Workspace Only)';
 type ReferencedUpload<T extends { upload_consent_id: string }> = Omit<T, 'upload_consent_id'> & { upload_request_id: string };
 export interface WorkflowStartBundle {
 	intent: WorkflowStartRequest;
@@ -30,6 +33,7 @@ export function validWorkflowStartBundle(value: unknown): value is WorkflowStart
 	return disclosureRef === upload.request_id && processingRef === upload.request_id && validDisclosureRequest(disclosure)
 		&& validProcessingRequest(processing) && processing.consent_version === 'assessment-ai-processing.v2' && processing.external_processing_permitted
 		&& processing.processing_policy_digest === value.intent.processing_policy_digest
+		&& (value.intent.providers.length > 0 || upload.event_types.every(type => WORKSPACE_UPLOAD_EVENT_TYPES.includes(type)))
 		&& upload.local_recording_session_id === value.intent.local_recording_session_id
 		&& canonicalSha256([...upload.approved_workspace_ids].sort()) === canonicalSha256([...value.intent.approved_workspace_ids].sort())
 		&& canonicalSha256(disclosure.categories) === canonicalSha256(['code_changes'])
@@ -74,7 +78,7 @@ export interface WorkflowSourceRequest {
 const uuid = (value: unknown): value is string => isUuid(value) && value === value.toLowerCase();
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function validProviders<Provider extends string>(value: unknown, allowed: readonly Provider[]): value is Provider[] {
-	return Array.isArray(value) && value.length > 0 && value.length <= allowed.length
+	return Array.isArray(value) && value.length <= allowed.length
 		&& new Set(value).size === value.length && value.every(item => allowed.includes(item));
 }
 
@@ -119,15 +123,22 @@ export function workflowConsentNotice(policy: WorkflowPolicy, codingSessionId: s
 	if (!validWorkflowPolicy(policy, codingSessionId) || !/^[a-zA-Z0-9.-]{1,253}$/.test(hostname)
 		|| !Number.isInteger(workspaceCount) || workspaceCount < 1 || workspaceCount > 32) { throw new Error('Workflow consent unavailable.'); }
 	const processor = policy.processor_policy;
-	return `AI providers ready for setup: ${policy.providers.map(provider => DISCLOSURE_SOURCE_LABELS[provider]).join(', ')}. Native chats require a separate confirmation for the selected session.\n\n`
+	const aiAvailable = policy.providers.length > 0;
+	const aiNotice = aiAvailable
+		? `AI chat is optional. AI providers ready for setup: ${policy.providers.map(provider => DISCLOSURE_SOURCE_LABELS[provider]).join(', ')}. Native chats require a separate confirmation for the selected session.`
+		: 'No compatible AI chat was found. You can start with workspace recording only. AI chat and tool activity will not be captured.';
+	return aiNotice + '\n\n'
 		+ `This assessment will record file activity, initial code baselines and code changes in ${workspaceCount} approved workspace folder(s). `
 		+ `Privacy-filtered evidence will be encrypted locally and uploaded to ${hostname}. `
 		+ (policy.providers.includes('codex') ? 'Codex may retain plaintext transcripts in its private launch directory. Sign-in through the OS credential store may be required. ' : '')
-		+ 'Unrelated chats, previous conversation history, private reasoning and system/developer instructions are excluded. Native chats without verified assessment linkage are not automatically included.\n\n'
-		+ 'Authorized job-owning recruiters may review permitted AI interactions, code changes and tool activity for assessment review. '
+		+ (aiAvailable ? 'Unrelated chats, previous conversation history, private reasoning and system/developer instructions are excluded. Native chats without verified assessment linkage are not automatically included. ' : '')
+		+ '\n\n'
+		+ `Authorized job-owning recruiters may review permitted ${aiAvailable ? 'AI interactions, code changes and tool activity' : 'code changes'} for assessment review. `
 		+ `Separately, ${processor.processor.name} (${processor.processor_scope.model}) may process permitted evidence for assessment performance evaluation using an external AI service. `
 		+ `Provider policy: operator-approved no training. Reports are retained for ${processor.terms.report_retention_days} days.\n\n`
-		+ 'Agree & Start explicitly approves recording, scoped uploads, recruiter disclosure, AI processing and prospective enrollment of supported assessment-launched AI sessions. '
+		+ 'Agree & Start Assessment explicitly approves recording, scoped uploads, recruiter disclosure and AI processing'
+		+ (aiAvailable ? ', as well as prospective enrollment of supported assessment-launched AI sessions. ' : '. ')
+		+ (aiAvailable ? `Choose “${WORKSPACE_ONLY_APPROVAL}” to approve only file activity and code changes for those purposes. ` : '')
 		+ 'These remain separate permissions with separate receipts. Approval applies prospectively to this assessment and recording only. '
 		+ 'Disclosure withdrawal blocks future capture authorization; previously authorized evidence can remain reviewable. Processing withdrawal blocks undispatched requests; existing reports remain until expiry. '
 		+ 'Revocation does not delete evidence or recall already transmitted/processed data. Stop Recording ends capture. Cancel does not start this assessment.';

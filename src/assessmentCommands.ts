@@ -151,7 +151,7 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 			const selected = await vscode.window.showWarningMessage(message, action);
 			if (selected === OPEN_ASSESSMENT_FOLDER) { await vscode.commands.executeCommand('vscode.openFolder'); }
 			if (selected === 'Show Assessment Status') { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
-			return selected === 'Retry Connection' || selected === 'Check Again';
+			return selected === 'Retry Connection';
 		}
 	});
 	const submit = createSubmissionCommand(controller, beforeSubmit, {

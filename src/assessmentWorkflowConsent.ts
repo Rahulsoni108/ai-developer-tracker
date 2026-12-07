@@ -12,6 +12,7 @@ import type { LocalEventQueue } from './localEventQueue';
 import type { ProcessingState } from './processingConsent';
 import { RailsWorkflowConsentClient, type WorkflowReceipts } from './railsWorkflowConsentClient';
 import { validWorkflowStartBundle, validWorkflowPolicy, workflowConsentNotice, workflowSourceCategories, WORKFLOW_CONSENT_VERSION,
+ WORKSPACE_UPLOAD_EVENT_TYPES,
  validWorkflowSourceBundle, type WorkflowPolicy, type WorkflowProvider, type WorkflowStartBundle, type WorkflowSourceBundle } from './assessmentWorkflowContract';
 
 type Queue = Pick<LocalEventQueue, 'getEvidenceConsent' | 'setEvidenceConsent' | 'setDisclosureConsent' | 'confirmDisclosureConsent' | 'suspendDisclosureCapture'>;
@@ -35,7 +36,7 @@ export function createWorkflowBundle(id: string, policy: WorkflowPolicy, workspa
  return { intent: { request_id: id, local_recording_session_id: id, consent_version: WORKFLOW_CONSENT_VERSION, approval_action: 'approve_assessment_workflow',
    approved_workspace_ids: workspaceIds, providers: [...policy.providers].sort(), processing_policy_digest: policy.processor_policy.policy_digest },
   upload: { request_id: uploadId, local_recording_session_id: id, approval_action: 'approve_upload', consent_version: 'assessment-evidence.v1', scope: 'assessment_evidence',
-   approved_workspace_ids: workspaceIds, event_types: [...PRIVACY_EVENT_TYPES].sort() },
+   approved_workspace_ids: workspaceIds, event_types: [...(policy.providers.length ? PRIVACY_EVENT_TYPES : WORKSPACE_UPLOAD_EVENT_TYPES)].sort() },
   disclosure: { ...common, request_id: randomUUID(), approval_action: 'approve_recruiter_disclosure', consent_version: 'assessment-disclosure.v1', audience: 'job_owning_recruiter', purpose: 'assessment_review' },
   processing: { ...common, request_id: randomUUID(), approval_action: 'approve_assessment_ai_processing', consent_version: 'assessment-ai-processing.v2',
    purpose: 'assessment_performance_evaluation', retention_policy_version: 'assessment-report-retention.v1', external_processing_permitted: true,
@@ -51,7 +52,7 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
  private readonly listener: { dispose(): void };
  constructor(private readonly recording: RecordingController, private readonly queue: Queue,
   private readonly secrets: Pick<SecretStorage, 'get' | 'store'>, private readonly client: RailsWorkflowConsentClient,
-  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string, isCurrent: () => boolean) => Promise<boolean>,
+  private readonly workspaceIds: () => string[], private readonly confirm: (notice: string, isCurrent: () => boolean, canIncludeAi: boolean) => Promise<boolean | 'workspace_only'>,
   private readonly recordProcessing: (auth: AssessmentAuthentication, state: ProcessingState) => Promise<void>,
   private readonly notice: (code: 'ready' | 'unavailable' | 'source_ready' | 'source_blocked' | 'withdrawn') => void = () => {},
   private readonly availableProviders: () => Promise<WorkflowProvider[]> = async () => ['claude', 'codex'],
@@ -74,7 +75,6 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
    }
   }
   const policy: WorkflowPolicy = { ...advertised, providers: advertised.providers.filter(provider => available.has(provider)) };
-  if (!policy.providers.length) { throw new AssessmentStartBlocked('provider_unavailable', 'unavailable'); }
   if (generation !== this.generation || signal.aborted || !validWorkflowPolicy(policy, auth.connection.codingSessionId)) { throw new AssessmentApiError('cancelled'); }
   this.prepared = { auth, policy, workspaces: [...this.workspaceIds()].sort(), approved: false };
  }
@@ -84,9 +84,10 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   const workspaceMatches = () => canonicalSha256(prepared.workspaces) === canonicalSha256([...this.workspaceIds()].sort());
   if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
   const accepted = await this.confirm(workflowConsentNotice(prepared.policy, prepared.auth.connection.codingSessionId,
-   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length), reviewCurrent);
+   new URL(prepared.auth.connection.uploadEndpoint).hostname, prepared.workspaces.length), reviewCurrent, prepared.policy.providers.length > 0);
   if (!accepted || !reviewCurrent()) { return false; }
   if (!workspaceMatches()) { throw new AssessmentStartBlocked('workspace_changed'); }
+  if (accepted === 'workspace_only') { prepared.policy = { ...prepared.policy, providers: [] }; }
   prepared.approved = true; return true;
  }
  async start(auth: AssessmentAuthentication, id: string, signal: AbortSignal): Promise<AssessmentServerStatus> {
@@ -113,6 +114,9 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
    const result = await this.client.recover(auth, ledger.bundle, signal);
    await this.persist(auth, result, ledger.policy); // Stored receipts do NOT restore live capture permission.
   }
+ }
+ hasApprovedAiProviders(id: string | undefined): boolean {
+  return !!id && this.live?.recordingId === id && this.live.ledger.bundle.intent.providers.length > 0;
  }
  permits(id: string | undefined, provider: WorkflowProvider): boolean {
   return !!id && !!this.live && this.live.recordingId === id && this.recording.isRecording && this.recording.sessionId === id

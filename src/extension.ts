@@ -1,4 +1,5 @@
 import { AssessmentWorkflowConsent, type AssessmentWorkflowLifecycle } from './assessmentWorkflowConsent';
+import { WORKSPACE_ONLY_APPROVAL } from './assessmentWorkflowContract';
 import { RailsWorkflowConsentClient } from './railsWorkflowConsentClient';
 import { ManagedCodexCapture } from './managedCodexCapture';
 import { NativeCodexCapture } from './nativeCodexCapture';
@@ -298,7 +299,8 @@ export async function activate(context: vscode.ExtensionContext) {
 		view => {
 			const state = view.state === 'ready' && view.readers.some(reader => reader.state === 'interrupted')
 				? 'ready (some readers interrupted)' : view.state.replace(/_/g, ' ');
-			const canConnect = activeAssessment?.mode === 'rails' && (view.state === 'not_connected' || view.state === 'interrupted');
+			const canConnect = activeAssessment?.mode === 'rails' && activeWorkflow?.hasApprovedAiProviders(recording.sessionId)
+				&& (view.state === 'not_connected' || view.state === 'interrupted');
 			aiCaptureStatus.command = canConnect ? CONNECT_AI_CHAT_COMMAND : AI_CAPTURE_STATUS_COMMAND;
 			aiCaptureStatus.text = view.state === 'not_connected' && canConnect ? `$(comment-discussion) ${CONNECT_AI_CHAT_ACTION}`
 				: `AI capture: ${state} | ${view.prompts} prompts / ${view.responses} responses`;
@@ -314,7 +316,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
 			const view = captureHealth.view;
 			const id = recording.sessionId;
-			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id)) {
+			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id) && activeWorkflow?.hasApprovedAiProviders(id)) {
 				void vscode.window.showInformationMessage(describeAiCaptureHealth(view), CONNECT_AI_CHAT_ACTION).then(selected => {
 					if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id) { void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); }
 				});
@@ -326,6 +328,10 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (!recording.isRecording || !id || !activeAssessment?.isAssociatedSession(id)) { void vscode.window.showInformationMessage('Start the paired assessment before connecting an AI session.'); return; }
 			const workflow = activeWorkflow;
 			if (!workflow) { void vscode.window.showInformationMessage('There are no supported AI chat connections for this recording. You can continue your assessment.'); return; }
+			if (!workflow.hasApprovedAiProviders(id)) {
+				void vscode.window.showInformationMessage('This recording is approved for workspace activity only. You can continue your assessment.');
+				return;
+			}
 			if (connectingAssessmentChat) { return; }
 			connectingAssessmentChat = true;
 			try {
@@ -910,7 +916,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	if (processorPolicyClient) { context.subscriptions.push(processorPolicyClient); }
 	const processingConsent = queue && processingClient ? new AssessmentProcessingConsent(context.secrets, queue, processingClient, approvedAssessmentSources, scope => processorPolicyClient!.get(scope.auth, AbortSignal.timeout(10000))) : undefined;
 	if (queue && assessmentApi instanceof RailsAssessmentApiClient && processingConsent) {
-		const messages = { ready: 'Assessment permissions ready. Use Connect Current AI Chat for an existing supported chat, or Launch Assessment AI Session for a tracked launch.',
+		const messages = { ready: 'Assessment permissions ready.',
 			source_ready: 'Assessment AI source authorization confirmed. Reader initialization is still required before capture-ready.', source_blocked: 'Assessment AI session authorization failed. No unapproved session content was imported.',
 			unavailable: 'Assessment permission refresh failed or consent changed. Capture stopped safely; evidence is preserved. Check Assessment Status before resuming.',
 			withdrawn: 'Assessment workflow consent withdrawn. Existing evidence is retained; withdrawal is not submission or deletion.' };
@@ -924,14 +930,15 @@ export async function activate(context: vscode.ExtensionContext) {
 				output.appendLine(`${parts.join('. ')}. No response content was logged.`);
 			}),
 			() => (vscode.workspace.workspaceFolders ?? []).map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
-			async (notice, reviewCurrent) => {
+			async (notice, reviewCurrent, canIncludeAi) => {
 				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
+				const actions = canIncludeAi ? [ASSESSMENT_START_APPROVAL, WORKSPACE_ONLY_APPROVAL] : [ASSESSMENT_START_APPROVAL];
 				const selected = await vscode.window.showWarningMessage('Review and start assessment', { modal: true, detail },
-					ASSESSMENT_START_APPROVAL, OPEN_ASSESSMENT_FOLDER);
+					...actions, OPEN_ASSESSMENT_FOLDER);
 				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
 					void vscode.commands.executeCommand('vscode.openFolder');
 				}
-				return selected === ASSESSMENT_START_APPROVAL;
+				return selected === WORKSPACE_ONLY_APPROVAL ? 'workspace_only' : selected === ASSESSMENT_START_APPROVAL;
 			},
 			async (auth, state) => processingConsent.acceptWorkflowReceipt({ auth, localSessionIds: assessment.associatedRecordingSessionIds,
 				currentRecording: state.request.local_recording_session_id,
@@ -1079,7 +1086,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, {
 		recordingId: () => recording.isRecording && recording.sessionId && assessment.isAssociatedSession(recording.sessionId) ? recording.sessionId : undefined,
 		capture: () => captureHealth.viewForSessions(assessment.associatedRecordingSessionIds),
-		canConnect: () => !!activeWorkflow,
+		canConnect: () => !!activeWorkflow?.hasApprovedAiProviders(recording.sessionId),
 		onChange: assessmentStatusChanged.event
 	}, async () => {
 		const id = recording.sessionId;
@@ -1088,7 +1095,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	}, message => {
 		const id = recording.sessionId;
-		if (!id || !activeWorkflow || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
+		if (!id || !activeWorkflow?.hasApprovedAiProviders(id) || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
 		void vscode.window.showInformationMessage(`${message} AI chat capture is optional.`, CONNECT_AI_CHAT_ACTION).then(selected => {
 			if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id && assessment.isAssociatedSession(id)) {
 				void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND);

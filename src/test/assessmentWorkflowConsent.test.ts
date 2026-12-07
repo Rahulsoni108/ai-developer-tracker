@@ -7,7 +7,6 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { canonicalSha256 } from '../canonicalJson';
 import { RecordingController } from '../recording';
 import { AssessmentController } from '../assessmentController';
-import { assessmentStartRecovery } from '../assessmentStartDiagnostics';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
@@ -46,7 +45,7 @@ suite('Explicit workflow consent integration', () => {
  let controller: AssessmentController; let writer: EventPersistence; let auth: AssessmentAuthentication;
  let store: AssessmentConnectionStore; let api: AssessmentApiClient;
  let secrets: Map<string,string>; let memory: Map<string,unknown>; let status: AssessmentServerStatus;
- let accepted: boolean; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
+ let accepted: boolean | 'workspace_only'; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
  let initial: WorkflowStartBundle | undefined; let uploadId: string; let revoked: boolean; let windowsClosed: boolean;
  let disclosures: { request: DisclosureRequest; receipt: Record<string,unknown> }[];
  let processing: Map<string,{ request: ProcessingRequest; receipt: Record<string,unknown> }>;
@@ -151,6 +150,7 @@ suite('Explicit workflow consent integration', () => {
  test('one explicit notice starts after all independent server receipts and persists protocol-2 code approvals', async () => {
   await controller.start(); assert.equal(controller.view.state, 'active', JSON.stringify(controller.view)); assert.equal(dialogs, 1); assert.equal(oldUploadDialogs, 0);
   assert.deepEqual(requests, ['policy','start']);
+  assert.equal(workflow.hasApprovedAiProviders(recording.sessionId), true);
   const event = createFileEvent({ sessionId: recording.sessionId!, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'src/synthetic.ts' } });
   await writer.write(event);
   const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
@@ -216,6 +216,16 @@ suite('Explicit workflow consent integration', () => {
   const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
   assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
  });
+ test('workspace-only approval skips AI grants even when providers are available', async () => {
+  accepted = 'workspace_only';
+  await controller.start();
+  assert.equal(dialogs, 1);
+  assert.match(consentNotice ?? '', /Agree & Start \(Workspace Only\)/);
+  assert.equal(controller.view.state, 'active');
+  assert.deepEqual(initial?.intent.providers, []);
+  assert.deepEqual(initial?.processing.categories, ['code_changes']);
+  assert.equal(workflow.hasApprovedAiProviders(recording.sessionId), false);
+ });
  test('stop drains the final admitted checkpoint before capture sealing without losing its approval', async () => {
   await controller.start(); const id = recording.sessionId!; recording.stop();
   const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'final-checkpoint.ts' } });
@@ -230,18 +240,38 @@ suite('Explicit workflow consent integration', () => {
   accepted = false; await controller.start(); assert.equal(recording.isRecording, false); assert.equal(initial, undefined); assert.deepEqual(requests, ['policy']);
   assert.equal(controller.view.state, 'paired');
  });
- test('no supported installed provider fails preflight before consent or server start', async () => {
+ test('starts workspace-only without an AI provider after explicit consent and records uploadable file evidence', async () => {
   availableProviders = [];
-  await controller.start();
-  assert.equal(controller.view.lastStart?.step, 'provider_unavailable');
-  assert.equal(assessmentStartRecovery(controller.view.lastStart!).action, 'Check Again');
-  assert.equal(initial, undefined);
-  assert.equal(dialogs, 0);
-  assert.equal(controller.view.deadline, undefined);
-  availableProviders = ['codex'];
+  accepted = false;
   await controller.start();
   assert.equal(dialogs, 1);
+  assert.match(consentNotice ?? '', /You can start with workspace recording only/);
+  assert.match(consentNotice ?? '', /Synthetic Processor/);
+  assert.doesNotMatch(consentNotice ?? '', /prospective enrollment|may review permitted AI interactions/);
+  assert.equal(recording.isRecording, false);
+  assert.equal(initial, undefined);
+  assert.equal(controller.view.deadline, undefined);
+
+  accepted = true;
+  await controller.start();
   assert.equal(controller.view.state, 'active');
+  assert.equal(controller.view.deadline, END);
+  const bundle = initial as WorkflowStartBundle | undefined;
+  assert.ok(bundle);
+  assert.deepEqual(bundle.intent.providers, []);
+  assert.deepEqual(bundle.disclosure.approved_source_sessions, []);
+  assert.deepEqual(bundle.processing.categories, ['code_changes']);
+  assert.ok(bundle.upload.event_types.length && bundle.upload.event_types.every(type => type.startsWith('file.')));
+  assert.equal(validWorkflowStartBundle({ ...bundle, upload: { ...bundle.upload, event_types: ['ai.prompt.submitted'] } }), false);
+  const id = recording.sessionId!;
+  assert.equal(workflow.hasApprovedAiProviders(id), false);
+  assert.equal(workflow.permits(id, 'codex'), false);
+  await assert.rejects(workflow.enroll('codex', randomUUID(), W));
+  assert.deepEqual(requests, ['policy', 'session_capabilities', 'policy', 'session_capabilities', 'start']);
+  const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'workspace-only.ts' } });
+  await writer.write(event);
+  const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
+  assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
  });
  test('source retries reuse the original explicit requests without granting on a lost response', async () => {
   await controller.start(); const sourceId = randomUUID(); fail = 'sources';
