@@ -69,6 +69,14 @@ suite('Assessment VS Code commands', () => {
 		assert.ok(text.includes('does not submit')); assert.equal(text.includes('Server deadline'), false); assert.equal(text.includes('successfully submitted'), false);
 		assert.ok(formatAssessmentStatus({ state: 'recovery', mode: 'rails', uploadConsent: false }).includes('Open Assessment Status for the next step'));
 	});
+	test('assessment status tooltip retains verified submission time after the archived connection is released', () => {
+		const submittedAt = '2030-01-01T10:04:05.000Z';
+		const text = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false,
+			archivedCount: 1, lastVerifiedSubmissionAt: submittedAt });
+		assert.match(text, /Last submitted assessment\. Server receipt verified/);
+		assert.ok(text.includes(new Date(submittedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })));
+		assert.doesNotMatch(text, /Server deadline/);
+	});
 	test('registers the assessment origin in the active manifest and reads the user setting through the activation key', async () => {
 		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker');
 		assert.ok(extension);

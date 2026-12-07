@@ -60,6 +60,12 @@ export function formatAssessmentStatusBar(view: AssessmentView): string {
 	return `Assessment: ${label}${view.mode === 'mock' ? ' (mock)' : ''}`;
 }
 
+export function describeArchivedSubmission(view: AssessmentView): { label: string; detail: string } | undefined {
+	if (view.mode === 'mock' || !view.lastVerifiedSubmissionAt) { return; }
+	const submittedAt = new Date(view.lastVerifiedSubmissionAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
+	return { label: 'Last submitted assessment', detail: `Server receipt verified. Submitted ${submittedAt}.` };
+}
+
 /** Presentation only: no authorization, evidence writes, automatic retries or new request IDs. */
 export interface SubmissionUi {
 	withProgress(task: (report: (message: string) => void) => Promise<void>): Promise<void>;

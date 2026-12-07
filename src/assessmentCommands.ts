@@ -2,7 +2,7 @@ import { assessmentStartRecovery, describeAssessmentStart, OPEN_ASSESSMENT_FOLDE
 import * as vscode from 'vscode';
 import type { AssessmentController, AssessmentView } from './assessmentController';
 import { CONNECT_AI_CHAT_COMMAND, type AiCaptureHealthView } from './assessmentAiCaptureHealth';
-import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
+import { createSubmissionCommand, describeArchivedSubmission, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
 import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 
@@ -127,6 +127,8 @@ export function formatAssessmentStatus(view: AssessmentView): string {
 		if (view.archivedUnconfirmedCount) { lines.push(`Archived assessment (submission unconfirmed): ${view.archivedUnconfirmedCount}.`); }
 		if (view.state === 'unpaired' && !view.archiving) { lines.push('Ready to pair a new assessment. Archived evidence remains isolated.'); }
 	}
+	const previous = describeArchivedSubmission(view);
+	if (previous) { lines.push(`${previous.label}. ${previous.detail}`); }
 	if (view.lastStart) { lines.push('Last start attempt: ' + describeAssessmentStart(view.lastStart)); }
 	if (view.lastSubmission) { lines.push(`Last submission attempt: ${view.lastSubmission.status}; step: ${view.lastSubmission.step}${view.lastSubmission.reason ? '; code: ' + view.lastSubmission.reason : ''}.`); }
 	if (view.uploadStatus) { lines.push(`Assessment delivery: ${view.uploadStatus}`); }
@@ -171,7 +173,7 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 	const currentStatus = () => ({ view: controller.view, recordingId: sources.recordingId(), capture: sources.capture(),
 		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection, canReconnect: controller.canReconnect });
 	const statusPanel = createAssessmentStatusPanel(currentStatus, () => controller.showStatus(), async action => {
-		if (action === 'setup' || action === 'reconnect' || action === 'resume') { await setup.setup(); return; }
+		if (action === 'setup' || action === 'pairNew' || action === 'reconnect' || action === 'resume') { await setup.setup(); return; }
 		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
 		if (action === 'retry') { await submit(false); return; }
 		const id = controller.associatedRecordingSessionIds.at(-1);

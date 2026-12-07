@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { RailsAssessmentApiClient } from '../railsAssessmentApiClient';
 import { HttpsEventTransport } from '../httpsEventTransport';
 import { AssessmentController } from '../assessmentController';
+import { describeAssessmentOverview } from '../assessmentStatusView';
 import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, assessmentCredentialKey, type AssessmentMetadata } from '../assessmentStorage';
 import { AssessmentApiError, type AssessmentAuthentication } from '../assessmentApiClient';
 import { AssessmentEventDelivery } from '../assessmentEventDelivery';
@@ -1017,6 +1018,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 				await controller.stopAndSubmit();
 			}
 			assert.equal(controller.view.state, 'submitted');
+			const submittedAt = metadata().serverStatus.submission!.submitted_at;
 
 			currentPairCode = 'WXYZ-2345-6789-ABCD';
 			currentSessionId = '43';
@@ -1030,6 +1032,12 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			await controller.pair(currentPairCode);
 			assert.equal(controller.view.state, 'paired');
 			assert.equal(controller.view.archivedCount, 1);
+			assert.equal(controller.view.lastVerifiedSubmissionAt, submittedAt);
+			assert.equal(controller.view.deadline, undefined);
+			const overview = describeAssessmentOverview({ view: controller.view, hasConnection: true, canConnect: false });
+			assert.equal(overview.submission.label, 'Not started');
+			assert.equal(overview.previousSubmission?.label, 'Last submitted assessment');
+			assert.deepEqual(overview.actions, ['setup']);
 		});
 
 		test('submission receipt missing -> recovery', async () => {
@@ -1137,9 +1145,11 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 				await controller.stopAndSubmit();
 			}
 			assert.equal(controller.view.state, 'submitted');
+			const submittedAt = metadata().serverStatus.submission!.submitted_at;
 
+			let offlineRequests = 0;
 			const offlineApi = new RailsAssessmentApiClient('https://assessment.invalid', {
-				send: async () => { throw new Error('OFFLINE_NETWORK_CALL_UNEXPECTED'); }
+				send: async () => { offlineRequests++; throw new Error('OFFLINE_NETWORK_CALL_UNEXPECTED'); }
 			});
 
 			await controller.dispose();
@@ -1155,6 +1165,13 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			assert.equal(controller.view.state, 'unpaired');
 			assert.equal(controller.view.archivedCount, 1);
 			assert.equal(controller.view.archivedUnconfirmedCount, 0);
+			assert.equal(controller.view.lastVerifiedSubmissionAt, submittedAt);
+			await controller.showStatus();
+			const overview = describeAssessmentOverview({ view: controller.view, hasConnection: false, canConnect: false });
+			assert.equal(overview.submission.label, 'Last submitted assessment');
+			assert.match(overview.submission.detail, /Server receipt verified/);
+			assert.deepEqual(overview.actions, ['pairNew']);
+			assert.equal(offlineRequests, 0);
 		});
 
 		test('pending encrypted events remain preserved', async () => {

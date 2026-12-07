@@ -34,6 +34,7 @@ export interface AssessmentView {
 	remainingMsAtLastCheck?: number; pendingEvents?: number;
 	uploadConsent: boolean; uploadStatus?: string;
 	lastStart?: AssessmentStartDiagnostic; archiving?: boolean; archivedCount?: number; archivedUnconfirmedCount?: number;
+	lastVerifiedSubmissionAt?: string;
 	lastSubmission?: AssessmentSubmissionDiagnostic;
 	/** Process-local work only. A retained submission intent is not a running operation. */
 	submissionInProgress?: boolean;
@@ -147,10 +148,13 @@ export class AssessmentController {
 	get view(): AssessmentView {
 		const status = this.metadata?.serverStatus;
 		const mode = this.metadata?.connection.mode ?? (this.api.mode === 'unavailable' ? undefined : this.api.mode);
+		const { archives, lastVerifiedSubmissionAt } = this.archiveIndex;
 		return { state: this.phase, ...(this.lastStart ? { lastStart: { ...this.lastStart } } : {}), ...(this.archiving ? { archiving: true } : {}),
 			...(this.lastSubmission ? { lastSubmission: { ...this.lastSubmission } } : {}), ...(this.submitting ? { submissionInProgress: true } : {}),
 			...(this.hasSubmissionIntent ? { submissionRequested: true } : {}), captureRecovery: this.captureRecovery,
-			...(this.archiveIndex.archives.length ? { archivedCount: this.archiveIndex.archives.length, archivedUnconfirmedCount: this.archiveIndex.archives.filter(item => !item.submissionConfirmed).length } : {}), ...(mode ? { mode } : {}), ...(this.reason ? { reason: this.reason } : {}),
+			...(archives.length ? { archivedCount: archives.length, archivedUnconfirmedCount: archives.filter(item => !item.submissionConfirmed).length } : {}),
+			...(lastVerifiedSubmissionAt ? { lastVerifiedSubmissionAt } : {}),
+			...(mode ? { mode } : {}), ...(this.reason ? { reason: this.reason } : {}),
 			...(status ? { serverTime: status.serverTime, serverState: status.state, ...(status.deadline ? { deadline: status.deadline,
 				remainingMsAtLastCheck: Math.max(0, Date.parse(status.deadline) - Date.parse(status.serverTime)) } : {}) } : {}),
 			...(this.pendingEvents !== undefined ? { pendingEvents: this.pendingEvents } : {}), uploadConsent: this.consent, ...(this.delivery?.status ? { uploadStatus: this.delivery.status } : {}) };

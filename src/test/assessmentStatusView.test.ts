@@ -91,7 +91,35 @@ suite('Unified assessment status', () => {
 		assert.doesNotMatch(mock.submission.detail, /receipt/);
 		const archived = describeAssessmentOverview({ ...current, hasConnection: false, view: { state: 'unpaired', mode: 'rails', uploadConsent: false,
 			archivedCount: 2, archivedUnconfirmedCount: 1, lastSubmission: { step: 'finalize', status: 'failed' } } });
-		assert.equal(archived.submission.label, 'Not started');
-		assert.deepEqual(archived.actions, ['setup']);
+		assert.deepEqual(archived.submission, { label: 'Archived locally', detail: 'Submission unconfirmed.' });
+		assert.deepEqual(archived.actions, ['pairNew']);
+	});
+
+	test('shows the archived verified receipt while offering a separate action to pair a new assessment', () => {
+		const submittedAt = '2030-01-01T10:04:05.000Z';
+		const archived: AssessmentView = { state: 'unpaired', mode: 'rails', uploadConsent: false,
+			archivedCount: 2, archivedUnconfirmedCount: 1, lastVerifiedSubmissionAt: submittedAt };
+		const idle = describeAssessmentOverview({ ...current, hasConnection: false, view: archived });
+		assert.equal(idle.submission.label, 'Last submitted assessment');
+		assert.match(idle.submission.detail, /Server receipt verified/);
+		assert.ok(idle.submission.detail.includes(new Date(submittedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })));
+		assert.equal(idle.previousSubmission, undefined);
+		assert.deepEqual(idle.actions, ['pairNew']);
+		assert.equal(canRefreshAssessmentOverview({ ...current, hasConnection: false, view: archived }), false);
+
+		const paired = describeAssessmentOverview({ ...current, view: { ...archived, state: 'paired' } });
+		assert.equal(paired.submission.label, 'Not started');
+		assert.deepEqual(paired.previousSubmission, idle.submission);
+		assert.deepEqual(paired.actions, ['setup']);
+
+		const attempting = describeAssessmentOverview({ ...current, view: { ...pending, lastVerifiedSubmissionAt: submittedAt } });
+		assert.equal(attempting.submission.label, 'Needs attention');
+		assert.deepEqual(attempting.previousSubmission, idle.submission);
+		assert.deepEqual(attempting.actions, ['retry']);
+
+		const mock = describeAssessmentOverview({ ...current, hasConnection: false, view: { ...archived, mode: 'mock' } });
+		assert.equal(mock.submission.label, 'Archived locally');
+		assert.equal(mock.previousSubmission, undefined);
+		assert.doesNotMatch(mock.submission.detail, /receipt verified/);
 	});
 });

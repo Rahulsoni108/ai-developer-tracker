@@ -910,10 +910,20 @@ export class LocalEventQueue {
 		if (this.database.prepare('SELECT 1 FROM assessment_archive_recordings r WHERE NOT EXISTS (SELECT 1 FROM assessment_archives a WHERE a.archive_id = r.archive_id) LIMIT 1').get()) {
 			throw new EvidenceEncryptionError('authentication_failed');
 		}
-		return { archives: rows.map(row => {
+		const index: AssessmentArchiveIndex = { archives: [] };
+		for (const row of rows) {
 			const value = this.readAssessmentArchive(String(row.archive_id), String(row.archive_json));
-			return { archiveId: value.archiveId, assessmentKey: assessmentArchiveKey(value.metadata.connection), recordingSessionIds: [...value.metadata.localRecordingSessionIds], submissionConfirmed: value.submissionConfirmed };
-		}) };
+			const { connection, localRecordingSessionIds, serverStatus, submitRequestId } = value.metadata;
+			const receipt = serverStatus.submission;
+			const submittedAt = value.submissionConfirmed && receipt?.request_id === submitRequestId
+				&& receipt.recording_count === localRecordingSessionIds.length ? receipt.submitted_at : undefined;
+			if (submittedAt && (!index.lastVerifiedSubmissionAt || submittedAt > index.lastVerifiedSubmissionAt)) {
+				index.lastVerifiedSubmissionAt = submittedAt;
+			}
+			index.archives.push({ archiveId: value.archiveId, assessmentKey: assessmentArchiveKey(connection),
+				recordingSessionIds: [...localRecordingSessionIds], submissionConfirmed: submittedAt !== undefined });
+		}
+		return index;
 	}
 	getAssessmentArchiveIndex(): Promise<AssessmentArchiveIndex> { return this.schedule(() => this.readAssessmentArchiveIndex()); }
 	/** Commit the complete connection and permanent upload quarantine atomically. No credentials, events,
