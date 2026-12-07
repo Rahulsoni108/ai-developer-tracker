@@ -7,7 +7,8 @@ import { describeAssessmentStart } from './assessmentStartDiagnostics';
 import { describeSubmission } from './assessmentSubmissionProgress';
 
 export const assessmentStatusActions = {
-	setup: 'Continue Setup', reconnect: 'Reconnect Assessment', connect: 'Connect AI Chat', submit: 'Stop & Submit', retry: 'Retry Submission'
+	setup: 'Continue Setup', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
+	submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
 } as const;
 export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
 type StatusDetail = { label: string; detail?: string };
@@ -59,6 +60,9 @@ function statusActions({ view, recordingId, canConnect, hasConnection, canReconn
 	if (awaitingSubmission) { return canRetry ? ['retry'] : []; }
 	if (recordingId) { return canConnect && view.mode === 'rails' ? ['connect', 'submit'] : ['submit']; }
 	if (canReconnect) { return ['reconnect']; }
+	if (view.captureRecovery === 'resume') { return ['resume', 'submitEvidence']; }
+	if (view.captureRecovery === 'submit') { return ['submitEvidence']; }
+	if (view.captureRecovery === 'blocked') { return []; }
 	const recoverableSetup = view.state === 'recovery' && hasConnection
 		&& !['authentication', 'protocol', 'storage', 'session_ended'].includes(view.reason ?? '');
 	return view.state === 'paired' || (view.state === 'unpaired' && view.mode) || recoverableSetup ? ['setup'] : [];
@@ -79,20 +83,25 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 	const { view, recordingId, capture, hasConnection } = current;
 	const recording = !!recordingId;
 	const submission = describeSubmission(view);
-	const awaitingSubmission = ['stopping', 'submission_pending'].includes(view.state)
-		|| hasConnection && ['pending', 'failed'].includes(view.lastSubmission?.status ?? '');
+	const awaitingSubmission = hasConnection && submission.state === 'recovery';
 	const recordingLabel = recording ? 'Recording' : view.state === 'starting' ? 'Starting'
-		: view.deadline || awaitingSubmission || view.state === 'submitted' ? 'Stopped' : 'Not started';
+		: view.captureRecovery === 'resume' ? 'Paused' : view.deadline || awaitingSubmission || view.state === 'submitted' ? 'Stopped' : 'Not started';
 	const pending = hasConnection && view.pendingEvents !== undefined ? `${view.pendingEvents} evidence events pending at last check.` : '';
 	const delivery = hasConnection && view.mode === 'rails' ? deliveryLabels[view.uploadStatus ?? ''] : '';
 	const submissionDetail = submissionStatus(view, awaitingSubmission, submission);
 	const notice = view.mode === 'mock' ? 'Local mock assessment. No evidence is uploaded.'
 		: !view.mode ? 'Configure a trusted HTTPS assessment.apiOrigin in user settings and reload to pair.' : '';
 	const recovery = !view.submissionInProgress && !awaitingSubmission && ['recovery', 'error'].includes(view.state);
+	const captureNotice = view.captureRecovery === 'resume'
+		? (view.reason === 'unavailable' ? 'Connection interrupted. ' : '')
+			+ 'Recording is paused. Resume Recording checks the connection and opens a fresh recording window after approval. Your deadline stays the same.'
+		: view.captureRecovery === 'submit' ? 'The capture deadline has passed. Submit Evidence sends the previously approved evidence for this assessment.'
+			: view.captureRecovery === 'blocked' ? 'Recording is stopped. Contact your assessment organizer to check your access and permissions.' : '';
 	const problem = current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
-		: !awaitingSubmission && view.lastStart?.status === 'failed' ? describeAssessmentStart(view.lastStart)
-		: recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'
-			: 'Assessment setup needs attention. Contact your assessment organizer if you cannot continue.' : '';
+		: !awaitingSubmission && view.lastStart?.status === 'failed' && (!captureNotice || view.captureRecovery === 'resume')
+			? [captureNotice, describeAssessmentStart(view.lastStart)].filter(Boolean).join('\n')
+		: captureNotice || (recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'
+			: 'Assessment setup needs attention. Contact your assessment organizer if you cannot continue.' : '');
 	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
 	return {
 		notice: [notice, problem, archive].filter(Boolean).join('\n'), actions: statusActions(current, awaitingSubmission, submission.canRetry),
@@ -171,6 +180,8 @@ function statusHtml(): string {
 	button:disabled { opacity: 0.6; cursor: default; }
 	#submit { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 	#submit:hover { background: var(--vscode-button-secondaryHoverBackground); }
+	#resume:not([hidden]) ~ #submitEvidence { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+	#resume:not([hidden]) ~ #submitEvidence:hover { background: var(--vscode-button-secondaryHoverBackground); }
 	@media (max-width: 380px) { dl > div { grid-template-columns: 1fr; gap: 0.35rem; } }
 </style>
 </head>

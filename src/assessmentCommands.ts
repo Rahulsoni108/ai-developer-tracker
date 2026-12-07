@@ -72,7 +72,8 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 			await controller.start();
 			const diagnostic = controller.view.lastStart;
 			if (guided && diagnostic?.step === 'recording_consent_declined') {
-				ui.info('Assessment is paired. Run Set Up Assessment to review permissions again when you are ready.');
+				ui.info(controller.view.deadline ? 'Recording is paused. Choose Resume Recording when you are ready.'
+					: 'Assessment is paired. Run Set Up Assessment to review permissions again when you are ready.');
 				return;
 			}
 			if (diagnostic?.status !== 'failed' || !await ui.recoverStart(assessmentStartRecovery(diagnostic))) { return; }
@@ -93,6 +94,9 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 			ui.info('Open Show Assessment Status to check the current assessment and its next action.'); return;
 		}
 		if (before.state === 'active') { showActive(before); return; }
+		if (before.captureRecovery === 'submit' || before.captureRecovery === 'blocked') {
+			ui.info('Open Show Assessment Status to check the current assessment and its next action.'); return;
+		}
 		if ((!controller.hasUnfinishedConnection || controller.canReconnect) && !await pair('Set Up Assessment')) { return; }
 		await start(true);
 		const after = controller.view;
@@ -113,8 +117,11 @@ export function formatAssessmentStatus(view: AssessmentView): string {
 				: 'Rails assessment connected. Submission requires durable evidence reconciliation and a verified server receipt.'
 			: 'Configure assessment.apiOrigin in user settings and reload to pair with Rails.';
 	const lines = [formatAssessmentStatusBar(view), backendStatus];
-	if (view.state === 'submission_pending' && view.deadline && view.serverTime && Date.parse(view.serverTime) >= Date.parse(view.deadline)) { lines.push('Capture deadline reached. New capture is stopped. Use Stop & Submit to deliver previously approved evidence; the server will mark a late submission. Valid authentication and upload consent are still required.'); }
-	if (view.state === 'recovery') { lines.push('Recovery required. Authentication failure does not prove the server assessment was deleted.'); }
+	if (view.captureRecovery === 'submit' || view.state === 'submission_pending' && view.deadline && view.serverTime && Date.parse(view.serverTime) >= Date.parse(view.deadline)) {
+		lines.push('Capture deadline reached. Open Assessment Status to submit previously approved evidence.');
+	}
+	if (view.captureRecovery === 'resume') { lines.push('Recording paused. Open Assessment Status and choose Resume Recording. Your deadline stays the same.'); }
+	if (view.state === 'recovery' && !view.captureRecovery) { lines.push('Recovery required. Open Assessment Status for the next step.'); }
 	if (view.archivedCount) {
 		lines.push(`Archived assessments retained locally: ${view.archivedCount}. Archiving does not submit an assessment.`);
 		if (view.archivedUnconfirmedCount) { lines.push(`Archived assessment (submission unconfirmed): ${view.archivedUnconfirmedCount}.`); }
@@ -164,15 +171,17 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 	const currentStatus = () => ({ view: controller.view, recordingId: sources.recordingId(), capture: sources.capture(),
 		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection, canReconnect: controller.canReconnect });
 	const statusPanel = createAssessmentStatusPanel(currentStatus, () => controller.showStatus(), async action => {
-		if (action === 'setup' || action === 'reconnect') { await setup.setup(); return; }
+		if (action === 'setup' || action === 'reconnect' || action === 'resume') { await setup.setup(); return; }
 		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
 		if (action === 'retry') { await submit(false); return; }
-		const id = sources.recordingId();
-		const label = assessmentStatusActions.submit;
-		const confirmed = await vscode.window.showWarningMessage('Stop recording and submit this assessment?', {
-			modal: true, detail: 'This ends assessment recording and starts submission of approved evidence.'
+		const id = controller.associatedRecordingSessionIds.at(-1);
+		const label = assessmentStatusActions[action];
+		const confirmed = await vscode.window.showWarningMessage(action === 'submit' ? 'Stop recording and submit this assessment?' : 'Submit evidence for this assessment?', {
+			modal: true, detail: 'This ends capture for the assessment and starts submission of approved evidence.'
 		}, label) === label;
-		if (confirmed && id && id === sources.recordingId() && describeAssessmentOverview(currentStatus()).actions.includes('submit')) { await submit(false); }
+		if (confirmed && id && id === controller.associatedRecordingSessionIds.at(-1) && describeAssessmentOverview(currentStatus()).actions.includes(action)) {
+			await submit(false);
+		}
 	});
 	return [
 		statusPanel, controller.observeView(statusPanel.update), sources.onChange(statusPanel.update),

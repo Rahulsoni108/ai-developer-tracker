@@ -256,8 +256,26 @@ suite('Assessment lifecycle foundation', () => {
 			const timeout = setTimeout(() => reject(new Error('Capture did not stop at deadline')), 1000);
 			const listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => {}, cancelled: () => {}, stopped: () => { clearTimeout(timeout); listener.dispose(); resolve(); } });
 		});
-		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'recovery');
+		assert.equal(controller.view.captureRecovery, 'submit'); assert.equal(controller.view.submissionRequested, undefined);
 		assert.equal(metadata().serverStatus.deadline, deadline); assert.equal(submits, 0);
+	});
+
+	test('a paused recording switches to first submission as the original deadline passes', async () => {
+		await paired(); const start = mock.startOrResume.bind(mock);
+		mock.startOrResume = async (...args) => ({ ...await start(...args), deadline: new Date(serverTime + 60).toISOString() });
+		await controller.start();
+		controller.reportCaptureInterruption(recording.sessionId!, 'timeout'); recording.stop();
+		assert.equal(controller.view.captureRecovery, 'resume');
+		assert.equal(controller.view.reason, 'unavailable');
+		assert.equal(controller.view.submissionRequested, undefined);
+		await new Promise<void>((resolve, reject) => {
+			const timeout = setTimeout(() => { watch.dispose(); reject(new Error('Deadline did not update the paused view')); }, 1000);
+			const watch = controller.observeView(view => {
+				if (view.captureRecovery === 'submit') { clearTimeout(timeout); watch.dispose(); resolve(); }
+			});
+		});
+		assert.equal(submits, 0);
 	});
 
 	test('network start failure and missing authentication never activate recording', async () => {
@@ -362,6 +380,8 @@ suite('Assessment lifecycle foundation', () => {
 		await paired(); await controller.start(); pending = 1; total = 1; await controller.stopAndSubmit();
 		await controller.dispose(); recording.dispose(); newRecording(); newController(); await controller.initialize();
 		await controller.showStatus(); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(controller.view.submissionRequested, true);
+		assert.equal(controller.view.captureRecovery, undefined);
 		assert.equal(controller.view.reason, 'recovery_required'); assert.equal(recording.isRecording, false);
 	});
 	test('throwing diagnostic observers cannot block submission or expose sensitive exception text', async () => {

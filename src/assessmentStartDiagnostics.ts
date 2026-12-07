@@ -60,7 +60,7 @@ export function assessmentStartRecovery(diagnostic: AssessmentStartDiagnostic): 
 export function formatAssessmentStartReview(folders: readonly WorkspaceFolder[], permissionNotice: string, deadline?: string): string {
 	return 'Connection verified with the assessment server.\n\nWorkspace ready. Check that this is the assigned project before starting.\n'
 		+ folders.map(folder => folder.uri.fsPath).join('\n') + '\n\n'
-		+ (deadline ? `The official deadline remains ${new Date(deadline).toLocaleString()}.\n\n`
+		+ (deadline ? `The official deadline remains ${new Date(deadline).toLocaleString()}. Recording resumes from the current workspace state. Activity during the pause is excluded.\n\n`
 			: 'The official timer starts after you agree and the server authorizes the start.\n\n')
 		+ permissionNotice;
 }

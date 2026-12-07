@@ -35,7 +35,7 @@ suite('Assessment VS Code commands', () => {
 		assert.equal(commands.find(command => command.command === 'ai-developer-tracker.stopRecording')!.title, 'AI Developer Tracker: Stop Recording (Without Submitting)');
 	});
 	test('status text makes pending submission and mock timing limitations explicit without connection identifiers', () => {
-		const text = formatAssessmentStatus({ state: 'submission_pending', mode: 'mock', uploadConsent: false, pendingEvents: 2,
+		const text = formatAssessmentStatus({ state: 'submission_pending', submissionRequested: true, mode: 'mock', uploadConsent: false, pendingEvents: 2,
 			serverTime: '2030-01-01T00:00:00Z', deadline: '2030-01-01T01:00:00Z' });
 		assert.ok(text.includes('LOCAL MOCK ONLY')); assert.ok(text.includes('Submission is not confirmed'));
 		assert.ok(text.includes('offline time is unverified')); assert.equal(text.includes('codingSessionId'), false);
@@ -49,13 +49,13 @@ suite('Assessment VS Code commands', () => {
 		assert.ok(formatAssessmentStatus({ state: 'unpaired', mode: 'mock', uploadConsent: false }).includes('LOCAL MOCK ONLY'));
 	});
 	test('pending submission displays the safe failed stage and an explicit recovery action', () => {
-		const text = formatAssessmentStatus({ state: 'submission_pending', mode: 'rails', uploadConsent: false, reason: 'recovery_required',
+		const text = formatAssessmentStatus({ state: 'submission_pending', submissionRequested: true, mode: 'rails', uploadConsent: false, reason: 'recovery_required',
 			lastSubmission: { step: 'freeze_manifest', status: 'failed', reason: 'recovery_required' } });
 		assert.ok(text.includes('Last submission attempt: failed; step: freeze_manifest; code: recovery_required.'));
 		assert.ok(text.includes('Retry Stop & Submit')); assert.equal(text.includes('submission is in progress'), false);
 	});
 	test('status distinguishes live submission, idle recovery and confirmed completion', () => {
-		const pending: AssessmentView = { state: 'submission_pending', mode: 'rails', uploadConsent: true,
+		const pending: AssessmentView = { state: 'submission_pending', submissionRequested: true, mode: 'rails', uploadConsent: true,
 			lastSubmission: { step: 'drain_uploads', status: 'running' } };
 		assert.match(formatAssessmentStatus(pending), /^Assessment: submission needs recovery/);
 		assert.match(formatAssessmentStatus({ ...pending, submissionInProgress: true }), /^Assessment: submitting — uploading approved evidence/);
@@ -67,7 +67,7 @@ suite('Assessment VS Code commands', () => {
 		const text = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false, archivedCount: 1, archivedUnconfirmedCount: 1 });
 		assert.ok(text.includes('Ready to pair a new assessment')); assert.ok(text.includes('submission unconfirmed'));
 		assert.ok(text.includes('does not submit')); assert.equal(text.includes('Server deadline'), false); assert.equal(text.includes('successfully submitted'), false);
-		assert.ok(formatAssessmentStatus({ state: 'recovery', mode: 'rails', uploadConsent: false }).includes('does not prove'));
+		assert.ok(formatAssessmentStatus({ state: 'recovery', mode: 'rails', uploadConsent: false }).includes('Open Assessment Status for the next step'));
 	});
 	test('registers the assessment origin in the active manifest and reads the user setting through the activation key', async () => {
 		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker');

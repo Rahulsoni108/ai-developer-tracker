@@ -6,7 +6,7 @@ suite('Unified assessment status', () => {
 	const deadline = '2030-01-01T10:30:00.000Z';
 	const active: AssessmentView = { state: 'active', mode: 'rails', uploadConsent: true, deadline, serverTime: '2030-01-01T10:00:00.000Z' };
 	const current = { hasConnection: true, canConnect: true, view: active };
-	const pending: AssessmentView = { ...active, state: 'submission_pending' };
+	const pending: AssessmentView = { ...active, state: 'submission_pending', submissionRequested: true };
 
 	test('shows the official deadline, active recording and optional AI together', () => {
 		const overview = describeAssessmentOverview({ ...current, recordingId: 'active-recording' });
@@ -64,6 +64,21 @@ suite('Unified assessment status', () => {
 		const invalidReceipt = describeAssessmentOverview({ ...current, view: { ...pending, reason: 'protocol' } });
 		assert.deepEqual(invalidReceipt.actions, []);
 		assert.match(invalidReceipt.submission.detail, /receipt could not be verified/);
+	});
+
+	test('separates paused capture, first submission after expiry and prior submission intent', () => {
+		const paused: AssessmentView = { ...active, state: 'recovery', captureRecovery: 'resume', reason: 'unavailable' };
+		const resume = describeAssessmentOverview({ ...current, view: paused });
+		assert.deepEqual(resume.actions, ['resume', 'submitEvidence']);
+		assert.equal(resume.recording.label, 'Paused');
+		assert.equal(resume.submission.label, 'Not started');
+		assert.match(resume.notice, /Connection interrupted.*Resume Recording/);
+		const ended = describeAssessmentOverview({ ...current, view: { ...paused, captureRecovery: 'submit', reason: 'session_ended' } });
+		assert.deepEqual(ended.actions, ['submitEvidence']);
+		assert.equal(ended.submission.label, 'Not started');
+		assert.match(ended.notice, /capture deadline has passed/);
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...paused, captureRecovery: 'blocked' } }).actions, []);
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...pending, serverState: 'revoked' } }).actions, []);
 	});
 
 	test('shows verified completion from the controller and distinguishes a mock or archived assessment', () => {

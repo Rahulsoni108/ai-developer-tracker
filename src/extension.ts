@@ -918,7 +918,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	if (queue && assessmentApi instanceof RailsAssessmentApiClient && processingConsent) {
 		const messages = { ready: 'Assessment permissions ready.',
 			source_ready: 'Assessment AI source authorization confirmed. Reader initialization is still required before capture-ready.', source_blocked: 'Assessment AI session authorization failed. No unapproved session content was imported.',
-			unavailable: 'Assessment permission refresh failed or consent changed. Capture stopped safely; evidence is preserved. Check Assessment Status before resuming.',
+			unavailable: 'Assessment recording paused. Captured evidence is saved locally.',
 			withdrawn: 'Assessment workflow consent withdrawn. Existing evidence is retained; withdrawal is not submission or deletion.' };
 		activeWorkflow = new AssessmentWorkflowConsent(recording, queue, context.secrets, new RailsWorkflowConsentClient(undefined,
 			(check, details) => {
@@ -933,7 +933,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			async (notice, reviewCurrent, canIncludeAi) => {
 				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
 				const actions = canIncludeAi ? [ASSESSMENT_START_APPROVAL, WORKSPACE_ONLY_APPROVAL] : [ASSESSMENT_START_APPROVAL];
-				const selected = await vscode.window.showWarningMessage('Review and start assessment', { modal: true, detail },
+				const selected = await vscode.window.showWarningMessage(assessment.view.deadline ? 'Review and resume recording' : 'Review and start assessment', { modal: true, detail },
 					...actions, OPEN_ASSESSMENT_FOLDER);
 				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
 					void vscode.commands.executeCommand('vscode.openFolder');
@@ -946,9 +946,15 @@ export async function activate(context: vscode.ExtensionContext) {
 			code => {
 				output.appendLine(`Assessment authorization state transition: ${code}.`);
 				output.appendLine(messages[code]);
-				if (code !== 'source_ready' && code !== 'ready') { void vscode.window.showInformationMessage(messages[code]); }
+				if (code === 'unavailable') {
+					const action = 'Show Assessment Status';
+					void vscode.window.showWarningMessage(messages[code], action).then(selected => {
+						if (selected === action) { void vscode.commands.executeCommand('ai-developer-tracker.showAssessmentStatus'); }
+					});
+				} else if (code !== 'source_ready' && code !== 'ready') { void vscode.window.showInformationMessage(messages[code]); }
 			},
-			availableTrackedProviders, failure => {
+			availableTrackedProviders, (failure, id) => {
+				assessment.reportCaptureInterruption(id, failure.reason);
 				output.appendLine(`Assessment permission refresh failed: stage=${failure.stage}; reason=${failure.reason}; elapsed_ms=${failure.elapsedMs}. Capture stopped; evidence preserved. No automatic restart.`);
 			}, undefined, nativeIdeProviders);
 		activeNativeIde = new NativeIdeChatCapture(recording, writer, activeWorkflow, (provider, state) => {

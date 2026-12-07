@@ -29,6 +29,7 @@ export interface AssessmentEvidence {
 }
 export interface AssessmentView {
 	state: AssessmentState; mode?: 'mock' | 'rails'; reason?: AssessmentFailure; serverTime?: string; deadline?: string;
+	serverState?: AssessmentServerStatus['state'];
 	/** Display only; measured at the last server response, never from the host's wall clock. */
 	remainingMsAtLastCheck?: number; pendingEvents?: number;
 	uploadConsent: boolean; uploadStatus?: string;
@@ -36,6 +37,8 @@ export interface AssessmentView {
 	lastSubmission?: AssessmentSubmissionDiagnostic;
 	/** Process-local work only. A retained submission intent is not a running operation. */
 	submissionInProgress?: boolean;
+	submissionRequested?: boolean;
+	captureRecovery?: 'resume' | 'submit' | 'blocked';
 }
 
 /** Assessment workflow only. RecordingController remains the sole recording-state owner. */
@@ -47,6 +50,7 @@ export class AssessmentController {
 	private pendingEvents?: number;
 	private lastStart?: AssessmentStartDiagnostic;
 	private lastSubmission?: AssessmentSubmissionDiagnostic;
+	private captureInterruption?: AssessmentFailure;
 	private readonly viewListeners = new Set<(view: AssessmentView) => void>();
 	private consent = false;
 	private initialized = false;
@@ -101,8 +105,10 @@ export class AssessmentController {
 			started: () => { this.scheduleCaptureDeadline(); }, cancelled: id => {
 				if (!this.archiving && this.evidenceConsents && this.auth && this.isAssociatedSession(id)) { this.closeStoppedConsent(id); }
 			},
-			stopped: id => { if (this.isAssociatedSession(id) && !this.disposed) { clearTimeout(this.captureDeadlineTimer); this.set('submission_pending');
-				if (!this.archiving && this.evidenceConsents && this.auth) { this.closeStoppedConsent(id); }
+			stopped: id => { if (this.isAssociatedSession(id) && !this.disposed && !this.archiving) {
+				if (this.submitting || this.hasSubmissionIntent) { this.set('submission_pending'); }
+				else { this.set('recovery', this.captureInterruption); }
+				if (this.evidenceConsents && this.auth) { void this.closeStoppedConsent(id); }
 			} }
 		});
 	}
@@ -117,6 +123,23 @@ export class AssessmentController {
 			&& !this.archiving && !this.recording.isRecording && !this.recording.isStarting;
 	}
 	get workflowStartPending(): boolean { return this.starting && !!this.workflow && this.api.mode === 'rails'; }
+	get pendingSubmissionRequestId(): string | undefined {
+		return this.hasSubmissionIntent && !this.archiving ? this.metadata?.submitRequestId : undefined;
+	}
+	private get hasSubmissionIntent(): boolean {
+		return this.metadata?.phase === 'submission_pending' || this.metadata?.phase === 'stopping';
+	}
+	private get captureRecovery(): AssessmentView['captureRecovery'] {
+		const status = this.metadata?.serverStatus;
+		if (!status?.localRecordingSessionIds.length || this.phase !== 'recovery' || this.hasSubmissionIntent || this.submitting) { return; }
+		if (status.state === 'revoked' || this.captureInterruption === 'consent_required'
+			|| ['authentication', 'protocol', 'storage', 'rejected'].includes(this.reason ?? '')) { return 'blocked'; }
+		if (status.state === 'expired' || this.captureInterruption === 'session_ended'
+			|| status.state === 'active' && this.remainingCaptureMs(status) <= 0) { return 'submit'; }
+		if (status.state === 'active') {
+			return ['authentication', 'consent_required', 'protocol', 'storage', 'rejected'].includes(this.captureInterruption ?? '') ? 'blocked' : 'resume';
+		}
+	}
 	observeView(listener: (view: AssessmentView) => void): { dispose(): void } {
 		this.viewListeners.add(listener);
 		return { dispose: () => { this.viewListeners.delete(listener); } };
@@ -126,18 +149,28 @@ export class AssessmentController {
 		const mode = this.metadata?.connection.mode ?? (this.api.mode === 'unavailable' ? undefined : this.api.mode);
 		return { state: this.phase, ...(this.lastStart ? { lastStart: { ...this.lastStart } } : {}), ...(this.archiving ? { archiving: true } : {}),
 			...(this.lastSubmission ? { lastSubmission: { ...this.lastSubmission } } : {}), ...(this.submitting ? { submissionInProgress: true } : {}),
+			...(this.hasSubmissionIntent ? { submissionRequested: true } : {}), captureRecovery: this.captureRecovery,
 			...(this.archiveIndex.archives.length ? { archivedCount: this.archiveIndex.archives.length, archivedUnconfirmedCount: this.archiveIndex.archives.filter(item => !item.submissionConfirmed).length } : {}), ...(mode ? { mode } : {}), ...(this.reason ? { reason: this.reason } : {}),
-			...(status ? { serverTime: status.serverTime, ...(status.deadline ? { deadline: status.deadline,
+			...(status ? { serverTime: status.serverTime, serverState: status.state, ...(status.deadline ? { deadline: status.deadline,
 				remainingMsAtLastCheck: Math.max(0, Date.parse(status.deadline) - Date.parse(status.serverTime)) } : {}) } : {}),
 			...(this.pendingEvents !== undefined ? { pendingEvents: this.pendingEvents } : {}), uploadConsent: this.consent, ...(this.delivery?.status ? { uploadStatus: this.delivery.status } : {}) };
 	}
 	isAssociatedSession(id: string): boolean { return this.metadata?.localRecordingSessionIds.includes(id) ?? false; }
+	reportCaptureInterruption(id: string, reason: AssessmentFailure | 'timeout'): void {
+		if (!this.disposed && this.recording.sessionId === id && this.isAssociatedSession(id) && !this.submitting) {
+			this.consent = false;
+			if (this.captureInterruption !== 'consent_required') { this.captureInterruption = reason === 'timeout' ? 'unavailable' : reason; }
+		}
+	}
 	/** Snapshot of this connection's recordings, including authorized recovery windows. */
 	get associatedRecordingSessionIds(): readonly string[] { return [...(this.metadata?.localRecordingSessionIds ?? [])]; }
 	/** General-purpose development uploader must never send assessment evidence to arbitrary credentials/endpoints. */
 	allowsDevelopmentUpload(id: string): boolean { return this.initialized && this.phase !== 'error' && !this.archiving && !this.archivedRecordings.has(id) && !this.isAssociatedSession(id); }
 	revokeUploadConsent(): Promise<void> {
 		this.consent = false; ++this.generation; this.request?.abort();
+		if (!this.submitting && this.metadata?.serverStatus.state === 'active' && this.metadata.serverStatus.localRecordingSessionIds.length) {
+			this.captureInterruption = 'consent_required';
+		}
 		const disabling = this.delivery?.disable() ?? Promise.resolve();
 		if (this.starting) { this.recording.stop(); }
 		this.set(this.phase, 'consent_required');
@@ -160,7 +193,7 @@ export class AssessmentController {
 			}
 			this.set('recovery'); await this.authenticate();
 			await this.refresh();
-			if (this.workflow) { await this.call(signal => this.workflow!.recover(this.auth!, this.metadata!.localRecordingSessionIds, signal)); }
+			await this.recoverWorkflow();
 			// A process restart cannot leave an old capture window implicitly open. No recording/upload is resumed.
 			if (this.evidenceConsents && this.metadata.serverStatus.state !== 'submitted') {
 				for (const id of this.metadata.localRecordingSessionIds) { await this.closeStoppedConsent(id); }
@@ -190,8 +223,8 @@ export class AssessmentController {
 			const metadata: AssessmentMetadata = { version: 1, connection: result.connection, credentialId, phase: 'paired',
 				localRecordingSessionIds: [], serverStatus: result.status, submitRequestId: previous?.submitRequestId ?? randomUUID() };
 			await this.store.save(metadata);
-			this.lastStart = undefined;
-			this.metadata = metadata; this.reconnectCandidate = undefined;
+			this.lastStart = undefined; this.lastSubmission = undefined;
+			this.metadata = metadata; this.reconnectCandidate = undefined; this.captureInterruption = undefined;
 			this.auth = { connection: result.connection, credential: result.credential }; this.initialized = true; this.set('paired');
 		});
 	}
@@ -206,7 +239,7 @@ export class AssessmentController {
 				this.set(this.phase, 'recording_busy'); return;
 			}
 			if (!this.metadata) { throw new AssessmentApiError('rejected'); }
-			if (['submission_pending', 'stopping', 'submitted'].includes(this.metadata.phase)) { throw new AssessmentApiError('recovery_required'); }
+			if (this.hasSubmissionIntent || this.metadata.phase === 'submitted') { throw new AssessmentApiError('recovery_required'); }
 			if (this.evidence.validateStartWorkspace) { await this.evidence.validateStartWorkspace(); }
 			if (this.disposed || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
 			this.startStep('credential_check'); await this.authenticate();
@@ -216,12 +249,16 @@ export class AssessmentController {
 				this.startStep(this.recording.isRecording ? 'manual_recording_active' : 'recording_start_pending', 'failed', 'recording_busy');
 				this.set(this.phase, 'recording_busy'); return;
 			}
-			if (!['paired', 'active'].includes(this.metadata.serverStatus.state)) { throw new AssessmentApiError('session_ended'); }
-			if (this.workflow && this.metadata.localRecordingSessionIds.length) {
+			if (!['paired', 'active'].includes(this.metadata.serverStatus.state) || this.remainingCaptureMs(this.metadata.serverStatus) <= 0) {
+				throw new AssessmentApiError('session_ended');
+			}
+			if (this.metadata.localRecordingSessionIds.length) {
 				// Recover an uncertain previous start before creating another recording, including without a reload.
-				await this.call(signal => this.workflow!.recover(this.auth!, this.metadata!.localRecordingSessionIds, signal));
+				await this.recoverWorkflow();
+				if (this.captureInterruption === 'consent_required') { throw new AssessmentApiError('consent_required'); }
 				if (this.evidenceConsents) { for (const id of this.metadata.localRecordingSessionIds) { await this.closeStoppedConsent(id); } }
 			}
+			if (this.disposed || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
 			this.set('starting'); this.starting = true;
 			try {
 				if (this.workflow && this.api.mode === 'rails') { this.startStep('workflow_preflight'); await this.call(signal => this.workflow!.prepare(this.auth!, signal)); }
@@ -233,6 +270,7 @@ export class AssessmentController {
 					this.consent = false; await this.save('paired'); this.set('paired', 'consent_required'); return;
 				}
 				if (!this.recording.isRecording || !this.isAssociatedSession(this.recording.sessionId!)) { throw new AssessmentApiError('consent_required'); }
+				this.captureInterruption = undefined;
 				this.startStep('recording_activation'); await this.save('active');
 				this.startStep('assessment_active', 'active'); this.set('active'); await this.enableDelivery();
 			} finally { this.starting = false; }
@@ -380,7 +418,8 @@ export class AssessmentController {
 					await this.store.archive(snapshot); // Atomic encrypted snapshot + quarantine, BEFORE clearing memory.
 					await this.loadArchiveIndex();
 					if (!this.archiveIndex.archives.some(item => item.archiveId === connectionId)) { throw new AssessmentApiError('storage'); }
-					this.metadata = undefined; this.auth = undefined; this.pendingEvents = undefined; this.lastStart = undefined; this.closingSessions.clear();
+					this.metadata = undefined; this.auth = undefined; this.pendingEvents = undefined; this.lastStart = undefined; this.lastSubmission = undefined;
+					this.captureInterruption = undefined; this.closingSessions.clear(); clearTimeout(this.captureDeadlineTimer);
 					this.initialized = true; this.set('unpaired');
 				} catch {
 					// Even an unknown commit outcome keeps this host blocked until retry/reload
@@ -455,8 +494,25 @@ export class AssessmentController {
 			if (!this.submitting && !this.archiving) { await this.enableDelivery(); }
 		})();
 		this.closingSessions.set(id, work);
-		this.consentWork = work.catch(() => { this.closingSessions.delete(id); this.set('submission_pending', 'recovery_required'); });
+		this.consentWork = work.catch(error => {
+			this.closingSessions.delete(id);
+			if (this.disposed || this.archiving || !this.isAssociatedSession(id)) { return; }
+			if (this.hasSubmissionIntent) { this.set('submission_pending', 'recovery_required'); }
+			else if (this.phase === 'recovery' && !this.submitting) {
+				const reason = error instanceof AssessmentApiError ? error.code : 'unavailable';
+				this.set('recovery', this.captureInterruption ?? reason);
+			}
+		});
 		return work;
+	}
+
+	private async recoverWorkflow(): Promise<void> {
+		if (!this.workflow || !this.metadata?.localRecordingSessionIds.length) { return; }
+		const result = await this.call(signal => this.workflow!.recover(this.auth!, this.metadata!.localRecordingSessionIds, signal));
+		if (result.permissionsWithdrawn && !this.hasSubmissionIntent && this.metadata.serverStatus.state === 'active') {
+			this.captureInterruption = 'consent_required';
+			this.set('recovery', this.captureInterruption);
+		}
 	}
 
 	private async authenticate(): Promise<void> {
@@ -494,10 +550,11 @@ export class AssessmentController {
 			}
 		}
 		if (status.state === 'active' && Date.parse(status.deadline!) <= Date.parse(status.serverTime)) { throw new AssessmentApiError('session_ended'); }
-		const phase = status.state === 'submitted' ? 'submitted' : status.state === 'expired' ? 'submission_pending' : ['stopping', 'submission_pending'].includes(this.metadata!.phase)
+		const phase = status.state === 'submitted' ? 'submitted' : this.hasSubmissionIntent
 			? 'submission_pending' : status.state === 'paired' ? 'paired' : this.recording.isRecording && this.isAssociatedSession(this.recording.sessionId!) ? 'active' : 'recovery';
 		const reason = ['expired', 'revoked'].includes(status.state) ? 'session_ended'
-			: phase === 'submission_pending' && !this.submitting ? this.reason ?? 'recovery_required' : undefined;
+			: phase === 'submission_pending' && !this.submitting ? this.reason ?? 'recovery_required'
+				: phase === 'recovery' ? this.captureInterruption : undefined;
 		await this.save(phase); this.set(phase, reason);
 	}
 	private accept(status: AssessmentServerStatus): void {
@@ -513,17 +570,22 @@ export class AssessmentController {
 	}
 	private scheduleCaptureDeadline(): void {
 		clearTimeout(this.captureDeadlineTimer);
-		const status = this.metadata?.serverStatus; const id = this.recording.sessionId;
-		if (this.disposed || !status?.deadline || !this.recording.isRecording || !id || !this.isAssociatedSession(id)) { return; }
-		// Rails timing plus monotonic elapsed time; changing the local clock cannot extend capture.
-		const remaining = Date.parse(status.deadline) - Date.parse(status.serverTime)
-			- Number(process.hrtime.bigint() - this.statusReceivedAt) / 1000000;
+		const status = this.metadata?.serverStatus;
+		if (this.disposed || status?.state !== 'active' || !status.deadline) { return; }
 		this.captureDeadlineTimer = setTimeout(() => {
-			if (!this.disposed && this.recording.isRecording && this.recording.sessionId === id && this.isAssociatedSession(id)) {
-				this.recording.stop(); this.set('submission_pending', 'session_ended');
+			const id = this.recording.sessionId;
+			if (!this.disposed && !this.archiving && !this.submitting && id && this.isAssociatedSession(id)) {
+				this.captureInterruption ??= 'session_ended';
+				this.recording.stop();
 			}
-		}, Math.max(0, remaining));
+			this.notifyView();
+		}, Math.max(0, Math.ceil(this.remainingCaptureMs(status))));
 		this.captureDeadlineTimer.unref?.();
+	}
+	private remainingCaptureMs(status: AssessmentServerStatus): number {
+		// Rails timing plus monotonic elapsed time; changing the local clock cannot extend capture.
+		return status.deadline ? Date.parse(status.deadline) - Date.parse(status.serverTime)
+			- Number(process.hrtime.bigint() - this.statusReceivedAt) / 1000000 : Infinity;
 	}
 	private async freeze(existingOnly = false): Promise<AssessmentFinalizationRequest> {
 		if (!this.metadata || !this.evidence.freezeFinalization) { throw new AssessmentApiError('recovery_required'); }
@@ -583,6 +645,7 @@ export class AssessmentController {
 		this.pendingEvents = undefined;
 		this.lastStart = undefined;
 		this.lastSubmission = undefined;
+		this.captureInterruption = undefined;
 	}
 	private async save(phase: AssessmentState): Promise<void> {
 		this.metadata!.phase = phase;
@@ -611,10 +674,12 @@ export class AssessmentController {
 				this.startStep(error instanceof AssessmentStartBlocked ? error.step : this.lastStart.step, 'failed', reason);
 			}
 			if (this.recording.isRecording && this.isAssociatedSession(this.recording.sessionId!)) {
-				const id = this.recording.sessionId!; this.recording.stop(); try { await this.evidence.flushStopped(id); } catch { /* Recovery remains required. */ }
+				const id = this.recording.sessionId!;
+				this.reportCaptureInterruption(id, reason);
+				this.recording.stop(); try { await this.evidence.flushStopped(id); } catch { /* Recovery remains required. */ }
 			}
 			this.consent = false; await this.delivery?.disable();
-			const phase = this.metadata?.phase === 'submission_pending' ? 'submission_pending' : this.metadata ? 'recovery' : 'error';
+			const phase = this.hasSubmissionIntent ? 'submission_pending' : this.metadata ? 'recovery' : 'error';
 			this.set(phase, reason);
 			if (this.metadata) { try { await this.save(phase); } catch { this.set('error', 'storage'); } }
 		}).finally(() => { if (this.busy === operation) { this.busy = undefined; } });

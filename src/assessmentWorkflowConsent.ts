@@ -21,13 +21,13 @@ interface Live { auth: AssessmentAuthentication; recordingId: string; ledger: Le
 const AUTHORIZATION_FRESHNESS_MS = 5000;
 export interface WorkflowRefreshFailure {
  stage: 'request' | 'authorization' | 'local_confirmation' | 'local_suspension';
- reason: 'timeout' | 'authentication' | 'protocol' | 'rejected' | 'cancelled' | 'unavailable' | 'storage' | 'consent_required';
+ reason: 'timeout' | 'authentication' | 'protocol' | 'rejected' | 'cancelled' | 'unavailable' | 'storage' | 'consent_required' | 'session_ended';
  elapsedMs: number;
 }
 export interface AssessmentWorkflowLifecycle {
  prepare(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void>;
  start(auth: AssessmentAuthentication, id: string, signal: AbortSignal): Promise<AssessmentServerStatus>;
- recover(auth: AssessmentAuthentication, ids: readonly string[], signal: AbortSignal): Promise<void>;
+ recover(auth: AssessmentAuthentication, ids: readonly string[], signal: AbortSignal): Promise<{ permissionsWithdrawn: boolean }>;
 }
 export function createWorkflowBundle(id: string, policy: WorkflowPolicy, workspaces: readonly string[]): WorkflowStartBundle {
  const uploadId = randomUUID(); const workspaceIds = [...workspaces].sort();
@@ -56,7 +56,7 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   private readonly recordProcessing: (auth: AssessmentAuthentication, state: ProcessingState) => Promise<void>,
   private readonly notice: (code: 'ready' | 'unavailable' | 'source_ready' | 'source_blocked' | 'withdrawn') => void = () => {},
   private readonly availableProviders: () => Promise<WorkflowProvider[]> = async () => ['claude', 'codex'],
-  private readonly onRefreshFailure: (failure: WorkflowRefreshFailure) => void = () => {},
+  private readonly onRefreshFailure: (failure: WorkflowRefreshFailure, recordingId: string) => void = () => {},
   private readonly nowNs: () => bigint = () => process.hrtime.bigint(),
   private readonly nativeIdeProviders: () => readonly NativeIdeProvider[] = () => []) {
   this.listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => this.schedule(), stopped: () => this.clear(),
@@ -108,12 +108,20 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   this.live = { auth, recordingId: id, ledger, confirmedAt: requestedAt }; this.notice('ready');
   return result.status;
  }
- async recover(auth: AssessmentAuthentication, ids: readonly string[], signal: AbortSignal): Promise<void> {
+ async recover(auth: AssessmentAuthentication, ids: readonly string[], signal: AbortSignal): Promise<{ permissionsWithdrawn: boolean }> {
+  let permissionsWithdrawn = false;
+  const lastRecordingId = ids.at(-1);
   for (const id of ids) {
    const ledger = await this.load(auth, id); if (!ledger) { continue; }
    const result = await this.client.recover(auth, ledger.bundle, signal);
    await this.persist(auth, result, ledger.policy); // Stored receipts do NOT restore live capture permission.
+   if (id === lastRecordingId) {
+    permissionsWithdrawn = ledger.locallyRevoked || (await this.queue.getEvidenceConsent(id))?.locallyRevoked === true
+     || result.upload.receipt?.state === 'revoked' || !!result.processing.receipt?.revoked_at
+     || result.confirmations.some(scope => scope.receipt?.state === 'revoked');
+   }
   }
+  return { permissionsWithdrawn };
  }
  hasApprovedAiProviders(id: string | undefined): boolean {
   return !!id && this.live?.recordingId === id && this.live.ledger.bundle.intent.providers.length > 0;
@@ -211,7 +219,7 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
   let requestedAt = startedAt; let signal: AbortSignal | undefined;
   let stage: WorkflowRefreshFailure['stage'] = 'request';
   const diagnose = (reason: WorkflowRefreshFailure['reason']) => {
-   try { this.onRefreshFailure({ stage, reason, elapsedMs: Math.max(0, Math.min(600000, Math.round(Number(this.nowNs() - startedAt) / 1000000))) }); }
+   try { this.onRefreshFailure({ stage, reason, elapsedMs: Math.max(0, Math.min(600000, Math.round(Number(this.nowNs() - startedAt) / 1000000))) }, live.recordingId); }
    catch { /* Diagnostic callbacks cannot prevent capture from stopping. */ }
   };
   try {
@@ -233,20 +241,24 @@ export class AssessmentWorkflowConsent implements AssessmentWorkflowLifecycle {
    }
    if (generation !== this.generation) { return; }
    stage = 'authorization';
-   if (!result || result.state !== 'active') { throw new AssessmentApiError('consent_required'); }
+   if (!result || result.state !== 'active') {
+    throw new AssessmentApiError(result?.status.state === 'expired' ? 'session_ended' : 'consent_required');
+   }
    stage = 'local_confirmation';
    await this.confirmReceipts(result, requestedAt);
    if (generation !== this.generation) { return; }
    if (remaining() <= 0) { throw new AssessmentApiError('cancelled'); }
    live.confirmedAt = requestedAt;
   } catch (error) { if (generation === this.generation) {
-   const reasons: WorkflowRefreshFailure['reason'][] = ['authentication', 'protocol', 'rejected', 'cancelled', 'unavailable', 'storage', 'consent_required'];
-   diagnose(remaining() <= 0 || stage === 'request' && signal?.aborted ? 'timeout' : error instanceof AssessmentApiError && reasons.includes(error.code as WorkflowRefreshFailure['reason'])
-    ? error.code as WorkflowRefreshFailure['reason'] : stage === 'local_confirmation' ? 'storage' : 'unavailable');
+   const reasons: WorkflowRefreshFailure['reason'][] = ['authentication', 'protocol', 'rejected', 'cancelled', 'unavailable', 'storage', 'consent_required', 'session_ended'];
+   const reason = error instanceof AssessmentApiError && reasons.includes(error.code as WorkflowRefreshFailure['reason'])
+    ? error.code as WorkflowRefreshFailure['reason'] : stage === 'local_confirmation' ? 'storage' : 'unavailable';
+   const timedOut = (reason === 'cancelled' || reason === 'unavailable') && (remaining() <= 0 || stage === 'request' && signal?.aborted);
+   diagnose(timedOut ? 'timeout' : reason);
    this.clear();
    try { await this.queue.suspendDisclosureCapture(live.recordingId); }
    catch { stage = 'local_suspension'; diagnose('storage'); }
-   finally { if (this.recording.sessionId === live.recordingId) { this.recording.stop(); } this.notice('unavailable'); }
+   finally { if (this.recording.sessionId === live.recordingId) { this.recording.stop(); this.notice('unavailable'); } }
   } }
   finally { if (generation === this.generation) { this.schedule(); } }
  }

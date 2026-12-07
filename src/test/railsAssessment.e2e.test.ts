@@ -320,12 +320,49 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			{ categories: ['code_changes'], workspaceIds: [WORKSPACE], sourceSessions: [] }, AbortSignal.timeout(2000)));
 		return { client, coordinator, grant };
 	}
+	test('resume retries the interrupted window closure before binding a new recording and can submit both windows', async () => {
+		await pairStart();
+		const first = await captureFile();
+		const originalDeadline = deadline;
+		const requestId = metadata().submitRequestId;
+		failRegistration = true;
+		controller.reportCaptureInterruption(first.sessionId, 'unavailable'); recording.stop();
+		await until(async () => (await queue.getEvidenceConsent(first.sessionId))?.pendingAction === 'stop', 'old window close intent');
+		await controller.start();
+		assert.equal(controller.view.captureRecovery, 'resume');
+		assert.equal(recording.isRecording, false);
+		assert.deepEqual(serverBindings, [first.sessionId]);
+		assert.equal(submission, undefined);
+
+		failRegistration = false;
+		await controller.start();
+		const afterResume = controller.view;
+		assert.equal(afterResume.state, 'active');
+		assert.equal(deadline, originalDeadline);
+		assert.equal(receipts.get(first.sessionId)?.state, 'stopped');
+		assert.equal(receipts.get(recording.sessionId!)?.state, 'active');
+		const resumed = await captureFile();
+		assert.notEqual(first.sessionId, resumed.sessionId);
+		assert.deepEqual(serverBindings, [first.sessionId, resumed.sessionId]);
+		await controller.stopAndSubmit();
+		if (controller.view.state !== 'submitted') {
+			assert.equal(controller.view.submissionRequested, true);
+			await until(async () => await queue.getPendingCount() === 0, 'both windows acknowledged ' + JSON.stringify(controller.view.lastSubmission));
+			await controller.stopAndSubmit();
+		}
+		assert.equal(controller.view.state, 'submitted', JSON.stringify(controller.view.lastSubmission));
+		assert.equal(finalized?.request_id, requestId);
+		assert.equal(finalized?.recordings.length, 2);
+		assert.ok(accepted.has(first.eventId) && accepted.has(resumed.eventId));
+	});
+
 	test('late submission drains approved pending SQLite evidence after restart, preserving deadline and receipt identity', async () => {
 		await pairStart(); const disclosure = await grantCodeDisclosure(); await delivery.disable(); const captured = await captureFile(); disclosure.client.dispose();
 		const originalDeadline = deadline; const requestId = metadata().submitRequestId;
 		serverOffsetMs = 3600000 + 60000;
 		await controller.showStatus();
-		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'recovery');
+		assert.equal(controller.view.captureRecovery, 'submit'); assert.equal(controller.view.submissionRequested, undefined);
 		await stopPipeline(); await makePipeline();
 		await until(async () => { await controller.stopAndSubmit(); return controller.view.state === 'submitted'; }, 'late evidence reconciliation');
 		assert.equal(controller.view.state, 'submitted'); assert.ok(accepted.has(captured.eventId));
