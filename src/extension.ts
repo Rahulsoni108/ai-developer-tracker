@@ -849,8 +849,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		await activeWorkflow?.flush();
 	};
 	const mockAssessments = vscode.workspace.getConfiguration('ai-developer-tracker.assessment.mock').inspect<boolean>('enabled')?.globalValue === true;
-	const assessmentOrigin = (vscode.workspace.getConfiguration('ai-developer-tracker.assessment').get<string>('apiOrigin')
-		|| vscode.workspace.getConfiguration('ai-developer-tracker.assessment').inspect<string>('apiOrigin')?.globalValue) ?? '';
+	const assessmentOrigin = vscode.workspace.getConfiguration('ai-developer-tracker.assessment').inspect<string>('apiOrigin')?.globalValue ?? '';
 	let assessmentApi: MockAssessmentApiClient | RailsAssessmentApiClient | UnavailableAssessmentApiClient = new UnavailableAssessmentApiClient();
 	if (mockAssessments) { assessmentApi = new MockAssessmentApiClient(); }
 	else if (assessmentOrigin) {
@@ -1113,7 +1112,14 @@ export async function activate(context: vscode.ExtensionContext) {
 		...registerProcessingCommands(assessment, processingConsent),
 		vscode.workspace.onDidChangeConfiguration(event => {
 			if (event.affectsConfiguration('ai-developer-tracker.assessment')) { void assessment.revokeUploadConsent();
-				void vscode.window.showWarningMessage('Assessment settings changed. Upload consent was revoked; reload before pairing or resuming with the new configuration.'); }
+				const reload = 'Reload Window';
+				const message = assessment.hasUnfinishedConnection
+					? 'Assessment settings changed and upload permission was revoked. Reload before resuming.'
+					: 'Assessment settings saved. Reload the editor, then run Set Up Assessment to continue.';
+				void vscode.window.showInformationMessage(message, reload).then(selected => {
+					if (selected === reload) { void vscode.commands.executeCommand('workbench.action.reloadWindow'); }
+				});
+			}
 		}));
 	const recordedEventSummaryOutput = vscode.window.createOutputChannel(RECORDED_EVENT_SUMMARY_TITLE);
 	context.subscriptions.push(

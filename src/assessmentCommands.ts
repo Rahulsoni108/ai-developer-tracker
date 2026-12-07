@@ -5,6 +5,7 @@ import { CONNECT_AI_CHAT_COMMAND, type AiCaptureHealthView } from './assessmentA
 import { createSubmissionCommand, describeArchivedSubmission, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
 import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
 import { isRailsPairingCode } from './railsAssessmentApiClient';
+import { validOrigin } from './evidenceApproval';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
 export const SET_UP_ASSESSMENT_COMMAND = 'ai-developer-tracker.setUpAssessment';
@@ -18,10 +19,16 @@ export const ASSESSMENT_STATUS_COMMAND = 'ai-developer-tracker.showAssessmentSta
 interface AssessmentSetupUi {
 	readCode(options: vscode.InputBoxOptions): Thenable<string | undefined>;
 	confirmMock(): Promise<boolean>;
+	configureServer?(): Promise<void>;
 	warn(message: string): void;
 	info(message: string): void;
 	offerAiChat?(message: string): void;
 	recoverStart(recovery: AssessmentStartRecovery): Promise<boolean>;
+}
+
+export function assessmentServerAddress(value: string): string | undefined {
+	const address = value.trim().replace(/\/$/, '');
+	return address.length <= 2048 && validOrigin(address) ? address : undefined;
 }
 
 export function createAssessmentSetupCommands(controller: Pick<AssessmentController, 'mode' | 'hasUnfinishedConnection' | 'canReconnect' | 'view' | 'pair' | 'start'>,
@@ -35,7 +42,9 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 
 	async function pair(title: string): Promise<boolean> {
 		if (controller.mode === 'unavailable') {
-			ui.warn('Configure a trusted HTTPS assessment.apiOrigin in user settings and reload. No mock fallback is used.'); return false;
+			if (!controller.hasUnfinishedConnection && ui.configureServer) { await ui.configureServer(); }
+			else { ui.warn('Set the trusted HTTPS assessment server in User settings and reload the editor.'); }
+			return false;
 		}
 		const existingConnection = 'This IDE already has an assessment connection. Use Show Assessment Status to continue.';
 		const reconnect = controller.canReconnect;
@@ -151,6 +160,21 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 	beforeSubmit: () => Promise<void> = async () => {}, offerAiChat?: (message: string) => void): vscode.Disposable[] {
 	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
 		readCode: options => vscode.window.showInputBox(options),
+		configureServer: async () => {
+			const value = await vscode.window.showInputBox({
+				title: 'Set the assessment server',
+				prompt: 'Paste the HTTPS server address from your verified assessment page. Enter saves it in User settings.',
+				ignoreFocusOut: true,
+				validateInput: address => assessmentServerAddress(address) ? undefined : 'Enter only the HTTPS server address from your assessment page.'
+			});
+			const address = value === undefined ? undefined : assessmentServerAddress(value);
+			if (!address || controller.hasUnfinishedConnection) { return; }
+			try {
+				await vscode.workspace.getConfiguration('ai-developer-tracker.assessment').update('apiOrigin', address, vscode.ConfigurationTarget.Global);
+			} catch {
+				void vscode.window.showWarningMessage('Could not save the assessment server. Check your User settings and try again.');
+			}
+		},
 		confirmMock: async () => (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
 			detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) === 'Use Local Mock',
 		info: message => { void vscode.window.showInformationMessage(message); },

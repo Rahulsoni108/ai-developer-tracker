@@ -1,11 +1,35 @@
 import { GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND } from '../assessmentDisclosureCommands';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
+import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, assessmentServerAddress, createAssessmentSetupCommands, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
 
 suite('Assessment VS Code commands', () => {
+	test('accepts a copied HTTPS origin and rejects additional URL components', () => {
+		assert.equal(assessmentServerAddress('  https://assessment.example.test/  '), 'https://assessment.example.test');
+		for (const value of ['ABCD-EFGH-JKLM-NPQR', 'http://assessment.example.test', 'https://assessment.example.test/api',
+			'https://user@assessment.example.test', 'https://assessment.example.test/?key=value', 'https://assessment.example.test/#setup']) {
+			assert.equal(assessmentServerAddress(value), undefined);
+		}
+	});
+	test('prompts a fresh editor for the assessment server before asking for a pairing code', async () => {
+		const controller = {
+			mode: 'unavailable' as const, hasUnfinishedConnection: false, canReconnect: false,
+			view: { state: 'unpaired' as const, uploadConsent: false },
+			pair: async () => assert.fail('must not pair without a configured server'),
+			start: async () => assert.fail('must not start without pairing'),
+		};
+		let prompts = 0;
+		const commands = createAssessmentSetupCommands(controller, false, {
+			configureServer: async () => { prompts++; },
+			readCode: () => assert.fail('must not ask for a code during server setup'),
+			confirmMock: async () => false,
+			info: () => {}, warn: () => {}, recoverStart: async () => false,
+		});
+		await commands.setup();
+		assert.equal(prompts, 1);
+	});
 	test('registers assessment and archive commands and defaults to an unpaired non-recording state without a backend', async function () {
 		this.timeout(15000);
 		const findStatusTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
