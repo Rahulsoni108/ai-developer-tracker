@@ -24,7 +24,7 @@ interface AssessmentSetupUi {
 	recoverStart(recovery: AssessmentStartRecovery): Promise<boolean>;
 }
 
-export function createAssessmentSetupCommands(controller: Pick<AssessmentController, 'mode' | 'hasUnfinishedConnection' | 'view' | 'pair' | 'start'>,
+export function createAssessmentSetupCommands(controller: Pick<AssessmentController, 'mode' | 'hasUnfinishedConnection' | 'canReconnect' | 'view' | 'pair' | 'start'>,
 	mockEnabled: boolean, ui: AssessmentSetupUi) {
 	let running = false;
 	async function run(action: () => Promise<unknown>): Promise<void> {
@@ -38,24 +38,27 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 			ui.warn('Configure a trusted HTTPS assessment.apiOrigin in user settings and reload. No mock fallback is used.'); return false;
 		}
 		const existingConnection = 'This IDE already has an assessment connection. Use Show Assessment Status to continue.';
-		if (controller.hasUnfinishedConnection) { ui.info(existingConnection); return false; }
+		const reconnect = controller.canReconnect;
+		if (controller.hasUnfinishedConnection && !reconnect) { ui.info(existingConnection); return false; }
 		if (mockEnabled && !await ui.confirmMock()) { return false; }
 		const code = await ui.readCode({
-			title: title + (mockEnabled ? ' (local mock)' : ' (Rails)'),
+			title: reconnect ? 'Reconnect Assessment' : title + (mockEnabled ? ' (local mock)' : ' (Rails)'),
 			password: true,
 			prompt: mockEnabled ? 'Dummy pairing code: DEMO-ASSESSMENT. Never enter real credentials.'
-				: 'Enter the pairing code shown on your assessment page after email verification.',
+				: reconnect ? 'Generate and enter a fresh pairing code from the verified page for this same assessment.'
+					: 'Enter the pairing code shown on your assessment page after email verification.',
 			ignoreFocusOut: true,
 			validateInput: mockEnabled ? undefined : value => isRailsPairingCode(value.trim()) ? undefined
 				: 'Enter the 16-character pairing code from your assessment page. The 6-digit email OTP is used in the browser.'
 		});
 		if (code === undefined) { return false; }
-		if (controller.hasUnfinishedConnection) { ui.info(existingConnection); return false; }
+		if (controller.canReconnect !== reconnect || controller.hasUnfinishedConnection && !reconnect) { ui.info(existingConnection); return false; }
 		await controller.pair(code.trim());
 		const view = controller.view;
 		if (view.reason === 'rejected') {
 			ui.warn(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
-				: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
+				: reconnect ? 'Check the fresh code on the verified page for this same assessment. If the code was already used, generate a new one.'
+					: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');
 		} else if (view.reason === 'storage') {
 			ui.warn('Could not save the assessment connection securely. Check this IDE’s SecretStorage and local storage access before trying again.');
 		} else if (view.reason) {
@@ -90,7 +93,7 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 			ui.info('Open Show Assessment Status to check the current assessment and its next action.'); return;
 		}
 		if (before.state === 'active') { showActive(before); return; }
-		if (!controller.hasUnfinishedConnection && !await pair('Set Up Assessment')) { return; }
+		if ((!controller.hasUnfinishedConnection || controller.canReconnect) && !await pair('Set Up Assessment')) { return; }
 		await start(true);
 		const after = controller.view;
 		if (after.state === 'active') { showActive(after); }
@@ -159,9 +162,9 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		showStatus: async () => { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
 	});
 	const currentStatus = () => ({ view: controller.view, recordingId: sources.recordingId(), capture: sources.capture(),
-		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection });
+		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection, canReconnect: controller.canReconnect });
 	const statusPanel = createAssessmentStatusPanel(currentStatus, () => controller.showStatus(), async action => {
-		if (action === 'setup') { await setup.setup(); return; }
+		if (action === 'setup' || action === 'reconnect') { await setup.setup(); return; }
 		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
 		if (action === 'retry') { await submit(false); return; }
 		const id = sources.recordingId();

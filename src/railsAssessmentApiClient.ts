@@ -44,9 +44,10 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 		this.consents = new RailsEvidenceConsentClient(transport, timeoutMs);
 		this.disclosures = new RailsDisclosureConsentClient(transport, timeoutMs);
 	}
-	async pair(code: string, signal: AbortSignal) {
+	async pair(code: string, signal: AbortSignal, reconnect?: Pick<AssessmentConnection, 'apiOrigin' | 'codingSessionId'>) {
 		if (!isRailsPairingCode(code)) { throw new AssessmentApiError('rejected'); }
-		const data = await this.send('/pair', 'POST', { pairing_code: code }, undefined, signal);
+		if (reconnect && reconnect.apiOrigin !== this.origin) { throw new AssessmentApiError('protocol'); }
+		const data = await this.send('/pair', 'POST', { pairing_code: code, ...(reconnect ? { reconnect_session_id: reconnect.codingSessionId } : {}) }, undefined, signal);
 		if (!exactObject(data, ['coding_session_id', 'api_origin', 'upload_endpoint', 'credential', 'credential_expires_at', 'status'])
 			|| data.api_origin !== this.origin || data.upload_endpoint !== this.origin + BASE + '/events'
 			|| typeof data.credential !== 'string' || !/^adt_ext_[A-Za-z0-9_-]{43}$/.test(data.credential) || !utcTime(data.credential_expires_at)) { throw new AssessmentApiError('protocol'); }

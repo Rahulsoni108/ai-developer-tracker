@@ -23,7 +23,7 @@ export interface AssessmentServerStatus {
 export interface AssessmentAuthentication { connection: AssessmentConnection; credential: string }
 export interface AssessmentApiClient {
 	readonly mode: 'mock' | 'rails' | 'unavailable';
-	pair(code: string, signal: AbortSignal): Promise<{ connection: AssessmentConnection; credential: string; status: AssessmentServerStatus }>;
+	pair(code: string, signal: AbortSignal, reconnect?: Pick<AssessmentConnection, 'apiOrigin' | 'codingSessionId'>): Promise<{ connection: AssessmentConnection; credential: string; status: AssessmentServerStatus }>;
 	startOrResume(auth: AssessmentAuthentication, request: { requestId: string; localRecordingSessionId: string }, signal: AbortSignal): Promise<AssessmentServerStatus>;
 	revokeCredential?(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void>;
 	getStatus(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AssessmentServerStatus>;

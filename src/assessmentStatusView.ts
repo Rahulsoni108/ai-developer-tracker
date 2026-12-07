@@ -7,7 +7,7 @@ import { describeAssessmentStart } from './assessmentStartDiagnostics';
 import { describeSubmission } from './assessmentSubmissionProgress';
 
 export const assessmentStatusActions = {
-	setup: 'Continue Setup', connect: 'Connect AI Chat', submit: 'Stop & Submit', retry: 'Retry Submission'
+	setup: 'Continue Setup', reconnect: 'Reconnect Assessment', connect: 'Connect AI Chat', submit: 'Stop & Submit', retry: 'Retry Submission'
 } as const;
 export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
 type StatusDetail = { label: string; detail?: string };
@@ -17,6 +17,7 @@ interface CurrentAssessment {
 	capture?: AiCaptureHealthView;
 	canConnect: boolean;
 	hasConnection: boolean;
+	canReconnect?: boolean;
 }
 
 const readerLabels: Record<AiCaptureHealthView['readers'][number]['state'], string> = {
@@ -53,10 +54,11 @@ function deadlineStatus(view: AssessmentView): StatusDetail {
 	return { label: deadline, detail: view.mode === 'mock' ? 'Simulated deadline.' : 'From the last verified server status.' };
 }
 
-function statusActions({ view, recordingId, canConnect, hasConnection }: CurrentAssessment, awaitingSubmission: boolean, canRetry: boolean): AssessmentStatusAction[] {
+function statusActions({ view, recordingId, canConnect, hasConnection, canReconnect }: CurrentAssessment, awaitingSubmission: boolean, canRetry: boolean): AssessmentStatusAction[] {
 	if (view.archiving || view.submissionInProgress || view.state === 'starting' || view.state === 'submitted') { return []; }
 	if (awaitingSubmission) { return canRetry ? ['retry'] : []; }
 	if (recordingId) { return canConnect && view.mode === 'rails' ? ['connect', 'submit'] : ['submit']; }
+	if (canReconnect) { return ['reconnect']; }
 	const recoverableSetup = view.state === 'recovery' && hasConnection
 		&& !['authentication', 'protocol', 'storage', 'session_ended'].includes(view.reason ?? '');
 	return view.state === 'paired' || (view.state === 'unpaired' && view.mode) || recoverableSetup ? ['setup'] : [];
@@ -87,7 +89,8 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 	const notice = view.mode === 'mock' ? 'Local mock assessment. No evidence is uploaded.'
 		: !view.mode ? 'Configure a trusted HTTPS assessment.apiOrigin in user settings and reload to pair.' : '';
 	const recovery = !view.submissionInProgress && !awaitingSubmission && ['recovery', 'error'].includes(view.state);
-	const problem = !awaitingSubmission && view.lastStart?.status === 'failed' ? describeAssessmentStart(view.lastStart)
+	const problem = current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
+		: !awaitingSubmission && view.lastStart?.status === 'failed' ? describeAssessmentStart(view.lastStart)
 		: recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'
 			: 'Assessment setup needs attention. Contact your assessment organizer if you cannot continue.' : '';
 	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
@@ -183,7 +186,7 @@ function statusHtml(): string {
 <script nonce="${nonce}">
 	const channel = acquireVsCodeApi();
 	const fields = ['deadline', 'recording', 'ai', 'submission'];
-	const actions = ['setup', 'connect', 'submit', 'retry'];
+	const actions = ${JSON.stringify(Object.keys(assessmentStatusActions))};
 	function setText(id, value) {
 		const element = document.getElementById(id);
 		if (element.textContent !== value) element.textContent = value;

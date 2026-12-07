@@ -41,6 +41,7 @@ export interface AssessmentView {
 /** Assessment workflow only. RecordingController remains the sole recording-state owner. */
 export class AssessmentController {
 	private metadata?: AssessmentMetadata;
+	private reconnectCandidate?: AssessmentMetadata;
 	private phase: AssessmentState = 'unpaired';
 	private reason?: AssessmentFailure;
 	private pendingEvents?: number;
@@ -108,6 +109,13 @@ export class AssessmentController {
 	private auth?: AssessmentAuthentication;
 	get mode(): AssessmentApiClient['mode'] { return this.api.mode; }
 	get hasUnfinishedConnection(): boolean { return !!this.metadata && this.metadata.phase !== 'submitted'; }
+	get canReconnect(): boolean {
+		const metadata = this.metadata;
+		return !!metadata && metadata === this.reconnectCandidate && metadata.phase === 'recovery'
+			&& this.api.mode === 'rails' && metadata.connection.mode === 'rails' && metadata.serverStatus.state === 'paired'
+			&& !metadata.localRecordingSessionIds.length && !metadata.serverStatus.localRecordingSessionIds.length
+			&& !this.archiving && !this.recording.isRecording && !this.recording.isStarting;
+	}
 	get workflowStartPending(): boolean { return this.starting && !!this.workflow && this.api.mode === 'rails'; }
 	observeView(listener: (view: AssessmentView) => void): { dispose(): void } {
 		this.viewListeners.add(listener);
@@ -163,7 +171,8 @@ export class AssessmentController {
 		return this.run(async () => {
 			if (this.archiving || this.recording.isRecording || this.recording.isStarting) { throw new AssessmentApiError('recording_busy'); }
 			if (!this.initialized) { throw new AssessmentApiError('storage'); }
-			if (this.metadata) {
+			const previous = this.canReconnect ? this.metadata : undefined;
+			if (this.metadata && !previous) {
 				if (await this.hasVerifiedFinalization(this.metadata)) {
 					await this.archiveCompletedAssessment(this.metadata);
 				} else {
@@ -171,15 +180,18 @@ export class AssessmentController {
 				}
 			}
 			if (!/^[A-Za-z0-9-]{4,128}$/.test(code)) { throw new AssessmentApiError('rejected'); }
-			const result = await this.call(signal => this.api.pair(code, signal));
+			const result = await this.call(signal => this.api.pair(code, signal, previous?.connection));
 			if (this.archiveIndex.archives.some(item => item.assessmentKey === assessmentArchiveKey(result.connection)) || !validConnection(result.connection) || result.connection.mode !== this.api.mode || !validServerStatus(result.status, result.connection)
 				|| result.status.localRecordingSessionIds.length || !/^[\x21-\x7e]{1,8192}$/.test(result.credential)) { throw new AssessmentApiError('protocol'); }
+			if (previous && (result.connection.codingSessionId !== previous.connection.codingSessionId || result.connection.apiOrigin !== previous.connection.apiOrigin
+				|| result.status.state !== 'paired')) { throw new AssessmentApiError('protocol'); }
 			const credentialId = randomUUID();
 			await this.store.putCredential(credentialId, result.credential);
+			const metadata: AssessmentMetadata = { version: 1, connection: result.connection, credentialId, phase: 'paired',
+				localRecordingSessionIds: [], serverStatus: result.status, submitRequestId: previous?.submitRequestId ?? randomUUID() };
+			await this.store.save(metadata);
 			this.lastStart = undefined;
-			this.metadata = { version: 1, connection: result.connection, credentialId, phase: 'paired',
-				localRecordingSessionIds: [], serverStatus: result.status, submitRequestId: randomUUID() };
-			await this.save('paired');
+			this.metadata = metadata; this.reconnectCandidate = undefined;
 			this.auth = { connection: result.connection, credential: result.credential }; this.initialized = true; this.set('paired');
 		});
 	}
@@ -463,6 +475,7 @@ export class AssessmentController {
 		if (this.metadata!.connection.mode === 'rails' && status.state === 'submitted'
 			&& !receiptMatches(status.submission, await this.freeze(true))) { throw new AssessmentApiError('protocol'); }
 		this.accept(status);
+		this.reconnectCandidate = undefined;
 		// Reconcile an interrupted start only after the server explicitly reports its durable bindings.
 		const unbound = this.metadata!.localRecordingSessionIds.filter(id => !status.localRecordingSessionIds.includes(id));
 		if (unbound.length) {
@@ -593,6 +606,7 @@ export class AssessmentController {
 		if (this.disposed) { return Promise.resolve(); }
 		const operation = Promise.resolve().then(action).catch(async error => {
 			const reason: AssessmentFailure = error instanceof AssessmentApiError ? error.code : 'unavailable';
+			if (reason === 'authentication') { this.reconnectCandidate = this.metadata; }
 			if (this.lastStart?.status === 'running') {
 				this.startStep(error instanceof AssessmentStartBlocked ? error.step : this.lastStart.step, 'failed', reason);
 			}

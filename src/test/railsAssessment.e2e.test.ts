@@ -128,6 +128,9 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			const control = (data: unknown) => json(response, { data: controlMutation ? controlMutation(path, data) : data });
 			if (path === BASE + '/pair') {
 				if (body.pairing_code !== currentPairCode || codeUsed) { json(response, { error: 'Pairing rejected.' }, 401); return; }
+				if (body.reconnect_session_id !== undefined && (body.reconnect_session_id !== currentSessionId || startedAt || serverBindings.length)) {
+					json(response, { error: 'Pairing rejected.' }, 401); return;
+				}
 				assert.equal(request.headers.authorization, undefined); codeUsed = true;
 				control({ ...fixture.pair, coding_session_id: currentSessionId, api_origin: origin, upload_endpoint: origin + BASE + '/events', credential: currentToken,
 					credential_expires_at: new Date(Date.now() + 7200000).toISOString(), status: status() }); return;
@@ -510,6 +513,49 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		const auth = await identity();
 		revoked = true;
 		await assert.rejects(api.getStatus(auth, AbortSignal.timeout(1000)), { code: 'authentication' });
+	});
+
+	test('reconnects an unstarted assessment with its original identity after authentication fails', async () => {
+		await controller.pair(PAIR_CODE);
+		const original = metadata();
+		assert.equal(controller.canReconnect, false);
+		revoked = true;
+		await controller.showStatus();
+		assert.equal(controller.view.reason, 'authentication');
+		assert.equal(controller.canReconnect, true);
+		codeUsed = false;
+		currentSessionId = '43';
+		currentPairCode = 'ABCD-EFGH-JKLM-NPQ2';
+		await controller.pair(currentPairCode);
+		assert.equal(controller.view.reason, 'rejected');
+		assert.equal(controller.canReconnect, true);
+		assert.equal(metadata().credentialId, original.credentialId);
+		assert.deepEqual(requests.at(-1)?.body, { pairing_code: currentPairCode, reconnect_session_id: original.connection.codingSessionId });
+		assert.equal(codeUsed, false);
+		currentSessionId = original.connection.codingSessionId;
+		currentToken = 'adt_ext_' + 'b'.repeat(43);
+		revoked = false;
+		await controller.pair(currentPairCode);
+		assert.equal(controller.view.state, 'paired');
+		assert.equal(controller.canReconnect, false);
+		assert.equal(metadata().submitRequestId, original.submitRequestId);
+		assert.equal(controller.view.deadline, undefined);
+		assert.equal(recording.isRecording, false);
+		assert.equal((await identity()).credential, currentToken);
+	});
+
+	test('an active recording that loses authentication never offers reconnect pairing', async () => {
+		await pairStart();
+		const before = metadata();
+		revoked = true;
+		await controller.showStatus();
+		assert.equal(controller.view.reason, 'authentication');
+		assert.equal(controller.canReconnect, false);
+		const attempts = requests.filter(request => request.path === BASE + '/pair').length;
+		await controller.pair('ABCD-EFGH-JKLM-NPQ2');
+		assert.equal(requests.filter(request => request.path === BASE + '/pair').length, attempts);
+		assert.deepEqual(metadata().localRecordingSessionIds, before.localRecordingSessionIds);
+		assert.equal(metadata().submitRequestId, before.submitRequestId);
 	});
 
 	test('rejects untrusted pairing origins/endpoints, malformed control envelopes, duplicates and expired credentials', async () => {
