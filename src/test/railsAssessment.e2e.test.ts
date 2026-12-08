@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { RailsAssessmentApiClient } from '../railsAssessmentApiClient';
 import { HttpsEventTransport } from '../httpsEventTransport';
 import { AssessmentController } from '../assessmentController';
+import { describeAssessmentOverview } from '../assessmentStatusView';
 import { AssessmentConnectionStore, ASSESSMENT_METADATA_KEY, assessmentCredentialKey, type AssessmentMetadata } from '../assessmentStorage';
 import { AssessmentApiError, type AssessmentAuthentication } from '../assessmentApiClient';
 import { AssessmentEventDelivery } from '../assessmentEventDelivery';
@@ -128,12 +129,23 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			const control = (data: unknown) => json(response, { data: controlMutation ? controlMutation(path, data) : data });
 			if (path === BASE + '/pair') {
 				if (body.pairing_code !== currentPairCode || codeUsed) { json(response, { error: 'Pairing rejected.' }, 401); return; }
+				if (body.reconnect_session_id !== undefined && (body.reconnect_session_id !== currentSessionId || startedAt || serverBindings.length)) {
+					json(response, { error: 'Pairing rejected.' }, 401); return;
+				}
 				assert.equal(request.headers.authorization, undefined); codeUsed = true;
 				control({ ...fixture.pair, coding_session_id: currentSessionId, api_origin: origin, upload_endpoint: origin + BASE + '/events', credential: currentToken,
 					credential_expires_at: new Date(Date.now() + 7200000).toISOString(), status: status() }); return;
 			}
 			if (!authenticated || revoked) { json(response, { error: 'Unauthorized.' }, 401); return; }
 			if (path === BASE + '/status') { assert.equal(request.method, 'GET'); assert.deepEqual(body, {}); control(status()); return; }
+			if (path === BASE + '/task_brief') {
+				assert.equal(request.method, 'GET'); assert.deepEqual(body, {});
+				assert.equal(request.headers.cookie, undefined);
+				if (status().state !== 'active') { json(response, { error: 'Unauthorized.' }, 401); return; }
+				control({ coding_session_id: currentSessionId, version_number: currentSessionId === '42' ? 2 : 3, title: 'Assigned assessment',
+					specification: { requirements: `Attempt ${currentSessionId} instructions`, acceptance_criteria: 'Check the retry behavior' }, readme: null });
+				return;
+			}
 			if (path === BASE + '/finalize') {
 				assert.equal(request.method, 'POST');
 				if (!validFinalizationRequest(body)) { json(response, { error: 'Invalid finalization.' }, 422); return; }
@@ -317,12 +329,49 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			{ categories: ['code_changes'], workspaceIds: [WORKSPACE], sourceSessions: [] }, AbortSignal.timeout(2000)));
 		return { client, coordinator, grant };
 	}
+	test('resume retries the interrupted window closure before binding a new recording and can submit both windows', async () => {
+		await pairStart();
+		const first = await captureFile();
+		const originalDeadline = deadline;
+		const requestId = metadata().submitRequestId;
+		failRegistration = true;
+		controller.reportCaptureInterruption(first.sessionId, 'unavailable'); recording.stop();
+		await until(async () => (await queue.getEvidenceConsent(first.sessionId))?.pendingAction === 'stop', 'old window close intent');
+		await controller.start();
+		assert.equal(controller.view.captureRecovery, 'resume');
+		assert.equal(recording.isRecording, false);
+		assert.deepEqual(serverBindings, [first.sessionId]);
+		assert.equal(submission, undefined);
+
+		failRegistration = false;
+		await controller.start();
+		const afterResume = controller.view;
+		assert.equal(afterResume.state, 'active');
+		assert.equal(deadline, originalDeadline);
+		assert.equal(receipts.get(first.sessionId)?.state, 'stopped');
+		assert.equal(receipts.get(recording.sessionId!)?.state, 'active');
+		const resumed = await captureFile();
+		assert.notEqual(first.sessionId, resumed.sessionId);
+		assert.deepEqual(serverBindings, [first.sessionId, resumed.sessionId]);
+		await controller.stopAndSubmit();
+		if (controller.view.state !== 'submitted') {
+			assert.equal(controller.view.submissionRequested, true);
+			await until(async () => await queue.getPendingCount() === 0, 'both windows acknowledged ' + JSON.stringify(controller.view.lastSubmission));
+			await controller.stopAndSubmit();
+		}
+		assert.equal(controller.view.state, 'submitted', JSON.stringify(controller.view.lastSubmission));
+		assert.equal(finalized?.request_id, requestId);
+		assert.equal(finalized?.recordings.length, 2);
+		assert.ok(accepted.has(first.eventId) && accepted.has(resumed.eventId));
+	});
+
 	test('late submission drains approved pending SQLite evidence after restart, preserving deadline and receipt identity', async () => {
 		await pairStart(); const disclosure = await grantCodeDisclosure(); await delivery.disable(); const captured = await captureFile(); disclosure.client.dispose();
 		const originalDeadline = deadline; const requestId = metadata().submitRequestId;
 		serverOffsetMs = 3600000 + 60000;
 		await controller.showStatus();
-		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'recovery');
+		assert.equal(controller.view.captureRecovery, 'submit'); assert.equal(controller.view.submissionRequested, undefined);
 		await stopPipeline(); await makePipeline();
 		await until(async () => { await controller.stopAndSubmit(); return controller.view.state === 'submitted'; }, 'late evidence reconciliation');
 		assert.equal(controller.view.state, 'submitted'); assert.ok(accepted.has(captured.eventId));
@@ -510,6 +559,49 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		const auth = await identity();
 		revoked = true;
 		await assert.rejects(api.getStatus(auth, AbortSignal.timeout(1000)), { code: 'authentication' });
+	});
+
+	test('reconnects an unstarted assessment with its original identity after authentication fails', async () => {
+		await controller.pair(PAIR_CODE);
+		const original = metadata();
+		assert.equal(controller.canReconnect, false);
+		revoked = true;
+		await controller.showStatus();
+		assert.equal(controller.view.reason, 'authentication');
+		assert.equal(controller.canReconnect, true);
+		codeUsed = false;
+		currentSessionId = '43';
+		currentPairCode = 'ABCD-EFGH-JKLM-NPQ2';
+		await controller.pair(currentPairCode);
+		assert.equal(controller.view.reason, 'rejected');
+		assert.equal(controller.canReconnect, true);
+		assert.equal(metadata().credentialId, original.credentialId);
+		assert.deepEqual(requests.at(-1)?.body, { pairing_code: currentPairCode, reconnect_session_id: original.connection.codingSessionId });
+		assert.equal(codeUsed, false);
+		currentSessionId = original.connection.codingSessionId;
+		currentToken = 'adt_ext_' + 'b'.repeat(43);
+		revoked = false;
+		await controller.pair(currentPairCode);
+		assert.equal(controller.view.state, 'paired');
+		assert.equal(controller.canReconnect, false);
+		assert.equal(metadata().submitRequestId, original.submitRequestId);
+		assert.equal(controller.view.deadline, undefined);
+		assert.equal(recording.isRecording, false);
+		assert.equal((await identity()).credential, currentToken);
+	});
+
+	test('an active recording that loses authentication never offers reconnect pairing', async () => {
+		await pairStart();
+		const before = metadata();
+		revoked = true;
+		await controller.showStatus();
+		assert.equal(controller.view.reason, 'authentication');
+		assert.equal(controller.canReconnect, false);
+		const attempts = requests.filter(request => request.path === BASE + '/pair').length;
+		await controller.pair('ABCD-EFGH-JKLM-NPQ2');
+		assert.equal(requests.filter(request => request.path === BASE + '/pair').length, attempts);
+		assert.deepEqual(metadata().localRecordingSessionIds, before.localRecordingSessionIds);
+		assert.equal(metadata().submitRequestId, before.submitRequestId);
 	});
 
 	test('rejects untrusted pairing origins/endpoints, malformed control envelopes, duplicates and expired credentials', async () => {
@@ -885,6 +977,60 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		}
 	});
 
+	test('reads the task brief without changing assessment status, and supports the full starter README size', async () => {
+		await pairStart();
+		const signal = AbortSignal.timeout(5000);
+		const snapshot = structuredClone(metadata());
+		assert.equal(controller.canViewTaskBrief, true);
+		assert.deepEqual(await controller.viewTaskBrief(signal), {
+			title: 'Assigned assessment', versionNumber: 2,
+			specification: { requirements: 'Attempt 42 instructions', acceptanceCriteria: 'Check the retry behavior' }
+		});
+		assert.deepEqual(requests.find(request => request.path === BASE + '/task_brief'),
+			{ path: BASE + '/task_brief', method: 'GET', body: {}, authenticated: true });
+
+		const readme = 'x'.repeat(256 * 1024);
+		controlMutation = (path, data) => path === BASE + '/task_brief' ? { ...(data as object), specification: null, readme } : data;
+		assert.equal((await controller.viewTaskBrief(signal)).readme, readme);
+		controlMutation = (path, data) => path === BASE + '/task_brief' ? { ...(data as object), coding_session_id: '43' } : data;
+		await assert.rejects(controller.viewTaskBrief(signal), (error: unknown) => error instanceof AssessmentApiError && error.code === 'protocol');
+		assert.equal(recording.isRecording, true);
+		assert.deepEqual(metadata(), snapshot);
+	});
+
+	test('drops a delayed task brief from the previous assessment after a second one starts', async () => {
+		await pairStart();
+		const original = api.getTaskBrief.bind(api);
+		let markFetched!: () => void;
+		let release!: () => void;
+		const fetched = new Promise<void>(resolve => { markFetched = resolve; });
+		const hold = new Promise<void>(resolve => { release = resolve; });
+		api.getTaskBrief = async (...args) => {
+			const brief = await original(...args);
+			markFetched();
+			await hold;
+			return brief;
+		};
+		const stale = assert.rejects(controller.viewTaskBrief(AbortSignal.timeout(5000)),
+			(error: unknown) => error instanceof AssessmentApiError && error.code === 'cancelled');
+		try {
+			await fetched;
+			await controller.archive(async () => true);
+			assert.equal(controller.canViewTaskBrief, false);
+			currentSessionId = '43'; currentToken = 'adt_ext_' + 'b'.repeat(43); currentPairCode = 'RSTU-VWXY-Z234-5678';
+			codeUsed = false; startedAt = undefined; deadline = undefined; serverBindings = []; starts.clear(); receipts.clear();
+			api.getTaskBrief = original;
+			await controller.pair(currentPairCode);
+			await controller.start();
+			const next = await controller.viewTaskBrief(AbortSignal.timeout(5000));
+			assert.equal(next.specification?.requirements, 'Attempt 43 instructions');
+			assert.equal(next.versionNumber, 3);
+		} finally {
+			release();
+			await stale;
+		}
+	});
+
 	test('non-assessment uploader still cannot transmit assessment envelopes or fabricate a permit', async () => {
 		uploadMode = 'auth'; await pairStart(); const event = await captureFile(); await until(() => received.length > 0, 'pending assessment'); await delivery.disable();
 		const scoped = await queue.getEvidenceConsent(event.sessionId); const currentStatus = await api.getStatus(await identity(), AbortSignal.timeout(1000));
@@ -934,6 +1080,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 				await controller.stopAndSubmit();
 			}
 			assert.equal(controller.view.state, 'submitted');
+			const submittedAt = metadata().serverStatus.submission!.submitted_at;
 
 			currentPairCode = 'WXYZ-2345-6789-ABCD';
 			currentSessionId = '43';
@@ -947,6 +1094,12 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			await controller.pair(currentPairCode);
 			assert.equal(controller.view.state, 'paired');
 			assert.equal(controller.view.archivedCount, 1);
+			assert.equal(controller.view.lastVerifiedSubmissionAt, submittedAt);
+			assert.equal(controller.view.deadline, undefined);
+			const overview = describeAssessmentOverview({ view: controller.view, hasConnection: true, canConnect: false });
+			assert.equal(overview.submission.label, 'Not started');
+			assert.equal(overview.previousSubmission?.label, 'Last submitted assessment');
+			assert.deepEqual(overview.actions, ['setup']);
 		});
 
 		test('submission receipt missing -> recovery', async () => {
@@ -1054,9 +1207,11 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 				await controller.stopAndSubmit();
 			}
 			assert.equal(controller.view.state, 'submitted');
+			const submittedAt = metadata().serverStatus.submission!.submitted_at;
 
+			let offlineRequests = 0;
 			const offlineApi = new RailsAssessmentApiClient('https://assessment.invalid', {
-				send: async () => { throw new Error('OFFLINE_NETWORK_CALL_UNEXPECTED'); }
+				send: async () => { offlineRequests++; throw new Error('OFFLINE_NETWORK_CALL_UNEXPECTED'); }
 			});
 
 			await controller.dispose();
@@ -1072,6 +1227,13 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			assert.equal(controller.view.state, 'unpaired');
 			assert.equal(controller.view.archivedCount, 1);
 			assert.equal(controller.view.archivedUnconfirmedCount, 0);
+			assert.equal(controller.view.lastVerifiedSubmissionAt, submittedAt);
+			await controller.showStatus();
+			const overview = describeAssessmentOverview({ view: controller.view, hasConnection: false, canConnect: false });
+			assert.equal(overview.submission.label, 'Last submitted assessment');
+			assert.match(overview.submission.detail, /Server receipt verified/);
+			assert.deepEqual(overview.actions, ['pairNew']);
+			assert.equal(offlineRequests, 0);
 		});
 
 		test('pending encrypted events remain preserved', async () => {

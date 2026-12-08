@@ -7,7 +7,6 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { canonicalSha256 } from '../canonicalJson';
 import { RecordingController } from '../recording';
 import { AssessmentController } from '../assessmentController';
-import { assessmentStartRecovery } from '../assessmentStartDiagnostics';
 import { AssessmentConnectionStore } from '../assessmentStorage';
 import { AssessmentWorkflowConsent, createWorkflowBundle, type WorkflowRefreshFailure } from '../assessmentWorkflowConsent';
 import { RailsWorkflowConsentClient } from '../railsWorkflowConsentClient';
@@ -46,7 +45,7 @@ suite('Explicit workflow consent integration', () => {
  let controller: AssessmentController; let writer: EventPersistence; let auth: AssessmentAuthentication;
  let store: AssessmentConnectionStore; let api: AssessmentApiClient;
  let secrets: Map<string,string>; let memory: Map<string,unknown>; let status: AssessmentServerStatus;
- let accepted: boolean; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
+ let accepted: boolean | 'workspace_only'; let dialogs: number; let oldUploadDialogs: number; let requests: string[]; let fail: string | undefined;
  let initial: WorkflowStartBundle | undefined; let uploadId: string; let revoked: boolean; let windowsClosed: boolean;
  let disclosures: { request: DisclosureRequest; receipt: Record<string,unknown> }[];
  let processing: Map<string,{ request: ProcessingRequest; receipt: Record<string,unknown> }>;
@@ -137,7 +136,11 @@ suite('Explicit workflow consent integration', () => {
    new RailsWorkflowConsentClient(transport), () => workspaceIds, async notice => { dialogs++; consentNotice = notice; assert.ok(notice.includes('Synthetic Processor')); return accepted; },
    (identity, state) => processingLedger.acceptWorkflowReceipt({ auth: identity, localSessionIds: controller.associatedRecordingSessionIds,
     currentRecording: state.request.local_recording_session_id, current: () => controller.isAssociatedSession(state.request.local_recording_session_id) && !controller.view.archiving }, state),
-   undefined, async () => [...availableProviders], diagnostic => { refreshFailures.push(diagnostic); if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); } },
+   undefined, async () => [...availableProviders], (diagnostic, id) => {
+    controller.reportCaptureInterruption(id, diagnostic.reason);
+    refreshFailures.push(diagnostic);
+    if (diagnosticThrows) { throw new Error('Synthetic diagnostic failure'); }
+   },
    () => refreshClock ? refreshClock() : process.hrtime.bigint(), () => nativeIde);
   api = { mode: 'rails', pair: async () => ({ ...auth, status }), getStatus: async () => status,
    startOrResume: async () => { throw new Error('Legacy start must not be called'); }, submit: async () => { throw new Error('Not a finalization test'); } };
@@ -151,6 +154,7 @@ suite('Explicit workflow consent integration', () => {
  test('one explicit notice starts after all independent server receipts and persists protocol-2 code approvals', async () => {
   await controller.start(); assert.equal(controller.view.state, 'active', JSON.stringify(controller.view)); assert.equal(dialogs, 1); assert.equal(oldUploadDialogs, 0);
   assert.deepEqual(requests, ['policy','start']);
+  assert.equal(workflow.hasApprovedAiProviders(recording.sessionId), true);
   const event = createFileEvent({ sessionId: recording.sessionId!, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'src/synthetic.ts' } });
   await writer.write(event);
   const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
@@ -216,6 +220,16 @@ suite('Explicit workflow consent integration', () => {
   const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
   assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
  });
+ test('workspace-only approval skips AI grants even when providers are available', async () => {
+  accepted = 'workspace_only';
+  await controller.start();
+  assert.equal(dialogs, 1);
+  assert.match(consentNotice ?? '', /Agree & Start \(Workspace Only\)/);
+  assert.equal(controller.view.state, 'active');
+  assert.deepEqual(initial?.intent.providers, []);
+  assert.deepEqual(initial?.processing.categories, ['code_changes']);
+  assert.equal(workflow.hasApprovedAiProviders(recording.sessionId), false);
+ });
  test('stop drains the final admitted checkpoint before capture sealing without losing its approval', async () => {
   await controller.start(); const id = recording.sessionId!; recording.stop();
   const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'final-checkpoint.ts' } });
@@ -230,18 +244,38 @@ suite('Explicit workflow consent integration', () => {
   accepted = false; await controller.start(); assert.equal(recording.isRecording, false); assert.equal(initial, undefined); assert.deepEqual(requests, ['policy']);
   assert.equal(controller.view.state, 'paired');
  });
- test('no supported installed provider fails preflight before consent or server start', async () => {
+ test('starts workspace-only without an AI provider after explicit consent and records uploadable file evidence', async () => {
   availableProviders = [];
-  await controller.start();
-  assert.equal(controller.view.lastStart?.step, 'provider_unavailable');
-  assert.equal(assessmentStartRecovery(controller.view.lastStart!).action, 'Check Again');
-  assert.equal(initial, undefined);
-  assert.equal(dialogs, 0);
-  assert.equal(controller.view.deadline, undefined);
-  availableProviders = ['codex'];
+  accepted = false;
   await controller.start();
   assert.equal(dialogs, 1);
+  assert.match(consentNotice ?? '', /You can start with workspace recording only/);
+  assert.match(consentNotice ?? '', /Synthetic Processor/);
+  assert.doesNotMatch(consentNotice ?? '', /prospective enrollment|may review permitted AI interactions/);
+  assert.equal(recording.isRecording, false);
+  assert.equal(initial, undefined);
+  assert.equal(controller.view.deadline, undefined);
+
+  accepted = true;
+  await controller.start();
   assert.equal(controller.view.state, 'active');
+  assert.equal(controller.view.deadline, END);
+  const bundle = initial as WorkflowStartBundle | undefined;
+  assert.ok(bundle);
+  assert.deepEqual(bundle.intent.providers, []);
+  assert.deepEqual(bundle.disclosure.approved_source_sessions, []);
+  assert.deepEqual(bundle.processing.categories, ['code_changes']);
+  assert.ok(bundle.upload.event_types.length && bundle.upload.event_types.every(type => type.startsWith('file.')));
+  assert.equal(validWorkflowStartBundle({ ...bundle, upload: { ...bundle.upload, event_types: ['ai.prompt.submitted'] } }), false);
+  const id = recording.sessionId!;
+  assert.equal(workflow.hasApprovedAiProviders(id), false);
+  assert.equal(workflow.permits(id, 'codex'), false);
+  await assert.rejects(workflow.enroll('codex', randomUUID(), W));
+  assert.deepEqual(requests, ['policy', 'session_capabilities', 'policy', 'session_capabilities', 'start']);
+  const event = createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W, eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath: 'workspace-only.ts' } });
+  await writer.write(event);
+  const proof = await queue.getAssessmentUploadContext(event, { codingSessionId: '42', origin, consentReceiptId: uploadId, serverTime: START });
+  assert.equal(proof?.assessmentEventApproval?.approvalProtocolVersion, 2);
  });
  test('source retries reuse the original explicit requests without granting on a lost response', async () => {
   await controller.start(); const sourceId = randomUUID(); fail = 'sources';
@@ -262,10 +296,50 @@ suite('Explicit workflow consent integration', () => {
   await (workflow as unknown as { refresh(): Promise<void> }).refresh();
   assert.equal(recording.isRecording, false); assert.equal(workflow.permits(id, 'codex'), false);
   assert.equal(controller.isAssociatedSession(id), true);
+  assert.equal(controller.view.captureRecovery, 'blocked');
+  assert.equal(controller.view.reason, 'authentication');
   assert.deepEqual(await queue.getSessionEvidenceStatus([id]), before);
   assert.equal(refreshFailures[0].stage, 'request'); assert.equal(refreshFailures[0].reason, 'authentication');
   assert.equal(requests.filter(path => path === 'status').length, 1);
   assert.equal(JSON.stringify(refreshFailures).includes(auth.credential), false);
+ });
+ test('a connection interruption pauses capture until fresh approval and preserves the assessment binding and deadline', async () => {
+  await controller.start();
+  const previousId = recording.sessionId!;
+  const write = (id: string, relativePath: string) => writer.write(createFileEvent({ sessionId: id, source: 'vscode', workspaceId: W,
+   eventType: 'file.modified', timestamp: new Date(START), payload: { relativePath } }));
+  await write(previousId, 'before-pause.ts');
+  refreshHttpStatus = 503;
+  await (workflow as unknown as { refresh(): Promise<void> }).refresh();
+  assert.equal(recording.isRecording, false);
+  assert.equal(controller.view.captureRecovery, 'resume');
+  assert.equal(controller.view.submissionRequested, undefined);
+  assert.equal(controller.view.reason, 'unavailable');
+  assert.equal(workflow.permits(previousId, 'codex'), false);
+  await assert.rejects(write(randomUUID(), 'during-pause.ts'));
+  assert.equal(await queue.getPendingCount(), 1);
+
+  await controller.start(); // Rails cannot confirm old permissions while offline.
+  assert.equal(recording.isRecording, false);
+  assert.equal(dialogs, 1);
+  refreshHttpStatus = undefined;
+  accepted = false;
+  await controller.start();
+  assert.equal(dialogs, 2);
+  assert.equal(recording.isRecording, false);
+  assert.equal(controller.view.captureRecovery, 'resume');
+  assert.equal(requests.filter(path => path === 'start').length, 1);
+
+  accepted = true;
+  await controller.start();
+  const nextId = recording.sessionId!;
+  assert.equal(controller.view.state, 'active');
+  assert.notEqual(nextId, previousId);
+  assert.equal(controller.view.deadline, END);
+  assert.deepEqual(controller.associatedRecordingSessionIds, [previousId, nextId]);
+  await write(nextId, 'after-resume.ts');
+  const retained = await queue.getPending(10);
+  assert.deepEqual(retained.map(event => 'relativePath' in event.payload ? event.payload.relativePath : undefined), ['before-pause.ts', 'after-resume.ts']);
  });
  test('refresh timeout remains fail closed and reports timeout rather than authentication', async () => {
   await controller.start(); const original = AbortSignal.timeout;
@@ -509,6 +583,10 @@ suite('Explicit workflow consent integration', () => {
   const before = await queue.getPendingCount(); await workflow.revoke(auth, id);
   assert.equal(recording.isRecording, false); assert.equal(workflow.permits(id, 'codex'), false); assert.equal(await queue.getPendingCount(), before);
   await assert.rejects(workflow.enroll('codex', randomUUID(), W));
+  await controller.start();
+  assert.equal(controller.view.captureRecovery, 'blocked');
+  assert.equal(recording.isRecording, false);
+  assert.equal(requests.filter(path => path === 'start').length, 1);
  });
  test('restart recovery loads receipts without restoring live recording or source permission', async () => {
   await controller.start(); const id = recording.sessionId!; recording.stop();
@@ -576,9 +654,10 @@ suite('Explicit workflow consent integration', () => {
     return true;
    }
   }, () => {}, workflow);
-  onRefreshRequest = () => assert.equal(controller.view.state, 'submission_pending');
+  onRefreshRequest = () => assert.equal(controller.view.captureRecovery, 'submit');
   await controller.initialize();
-  assert.equal(controller.view.state, 'submission_pending');
+  assert.equal(controller.view.captureRecovery, 'submit');
+  assert.equal(controller.view.submissionRequested, undefined);
   assert.equal(controller.view.reason, 'session_ended');
   assert.equal(controller.view.deadline, END);
   assert.equal(recording.isRecording, false);

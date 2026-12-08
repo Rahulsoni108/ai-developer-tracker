@@ -1,5 +1,6 @@
 import type { AssessmentFailure } from './assessmentApiClient';
 import type { AssessmentController, AssessmentSubmissionDiagnostic, AssessmentView } from './assessmentController';
+import { describeAssessmentDeadline } from './assessmentDeadline';
 
 const steps: Record<AssessmentSubmissionDiagnostic['step'], string> = {
 	stop_capture: 'Stopping assessment capture', save_intent: 'Saving submission recovery information',
@@ -39,11 +40,12 @@ export function describeSubmission(view: AssessmentView): { state: 'working' | '
 		return { state: 'working', label: steps[diagnostic.step], canRetry: false,
 			message: `${steps[diagnostic.step]}. Submission is not confirmed yet. Keep VS Code open until this attempt finishes.` };
 	}
-	if (['submission_pending', 'stopping', 'recovery', 'error'].includes(view.state) || diagnostic?.status === 'failed' || diagnostic?.status === 'pending') {
+	if (view.submissionRequested || view.submissionInProgress) {
 		const reason = view.reason ?? diagnostic?.reason ?? 'recovery_required';
-		const action = guidance[reason];
+		const action = view.serverState === 'revoked' ? { message: 'Assessment access was revoked. Contact your assessment organizer.', retry: false } : guidance[reason];
 		return { state: 'recovery', label: 'Submission requires recovery', canRetry: action.retry,
-			message: `Submission is not confirmed.${diagnostic ? ' Last step: ' + steps[diagnostic.step] + '.' : ''} ${action.message} Existing encrypted evidence and submission recovery information are retained; retry uses the same submission request.` };
+			message: `Submission is not confirmed.${diagnostic ? ' Last step: ' + steps[diagnostic.step] + '.' : ''} ${action.message} Existing encrypted evidence and submission recovery information are retained.`
+				+ (action.retry ? ' A retry uses the same submission request.' : '') };
 	}
 	return { state: 'idle', label: 'Submission not started', canRetry: false,
 		message: view.archiving ? 'Assessment archival is in progress. Check Assessment Status after it finishes. Archiving does not submit an assessment.'
@@ -53,9 +55,17 @@ export function describeSubmission(view: AssessmentView): { state: 'working' | '
 export function formatAssessmentStatusBar(view: AssessmentView): string {
 	const submission = describeSubmission(view);
 	const label = view.archiving ? 'archiving' : submission.state === 'working' ? `submitting — ${submission.label.toLowerCase()}`
-		: ['submission_pending', 'stopping'].includes(view.state) ? 'submission needs recovery'
+		: submission.state === 'recovery' ? 'submission needs recovery'
+			: view.captureRecovery === 'resume' ? 'recording paused' : view.captureRecovery === 'submit' ? 'capture ended'
 			: view.state === 'unpaired' && view.archivedCount ? 'ready to pair' : view.state.replace(/_/g, ' ');
-	return `Assessment: ${label}${view.mode === 'mock' ? ' (mock)' : ''}`;
+	const remaining = describeAssessmentDeadline(view);
+	return `Assessment: ${label}${view.mode === 'mock' ? ' (mock)' : ''}${remaining ? ` · ${remaining.label}` : ''}`;
+}
+
+export function describeArchivedSubmission(view: AssessmentView): { label: string; detail: string } | undefined {
+	if (view.mode === 'mock' || !view.lastVerifiedSubmissionAt) { return; }
+	const submittedAt = new Date(view.lastVerifiedSubmissionAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
+	return { label: 'Last submitted assessment', detail: `Server receipt verified. Submitted ${submittedAt}.` };
 }
 
 /** Presentation only: no authorization, evidence writes, automatic retries or new request IDs. */
@@ -65,7 +75,7 @@ export interface SubmissionUi {
 	info(message: string): Promise<void>;
 	showStatus(): Promise<void>;
 }
-type SubmissionController = Pick<AssessmentController, 'view' | 'observeView' | 'stopAndSubmit'>;
+type SubmissionController = Pick<AssessmentController, 'view' | 'observeView' | 'stopAndSubmit' | 'pendingSubmissionRequestId'>;
 export function createSubmissionCommand(controller: SubmissionController, beforeSubmit: () => Promise<void>, ui: SubmissionUi): (showResult?: boolean) => Promise<void> {
 	let inFlight: Promise<void> | undefined;
 	const perform = async (): Promise<boolean> => {
@@ -92,8 +102,9 @@ export function createSubmissionCommand(controller: SubmissionController, before
 			}
 			const result = describeSubmission(controller.view);
 			if (result.state === 'submitted' || result.state === 'idle') { await ui.info(result.message); return; }
-			const choice = await ui.warn(result.message, result.canRetry ? [retry, status] : [status]);
-			if (choice === retry && result.canRetry) { await run(); }
+			const requestId = controller.pendingSubmissionRequestId;
+			const choice = await ui.warn(result.message, result.canRetry && requestId ? [retry, status] : [status]);
+			if (choice === retry && requestId && requestId === controller.pendingSubmissionRequestId && describeSubmission(controller.view).canRetry) { await run(); }
 			if (choice === status) { await ui.showStatus(); }
 		});
 		inFlight = work;

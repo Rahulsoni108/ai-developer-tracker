@@ -14,7 +14,7 @@ import { EvidenceCipher } from '../evidenceEncryption';
 import { supplyEvidenceKeys } from '../evidenceKeyStorage';
 import { LOCAL_QUEUE_FILENAME } from '../localEventQueue';
 import { createFileEvent } from '../eventSchema';
-import type { AssessmentArchiveStorage } from '../assessmentArchive';
+import type { AssessmentArchive, AssessmentArchiveStorage } from '../assessmentArchive';
 
 suite('Safe assessment archive and re-pair', function () {
 	this.timeout(20000);
@@ -112,6 +112,31 @@ suite('Safe assessment archive and re-pair', function () {
 		await close(); await open(); assert.equal(controller.view.state, 'unpaired'); assert.equal(controller.view.archivedCount, 1);
 		assert.equal(controller.view.deadline, undefined); assert.equal(controller.view.uploadConsent, false); assert.equal(controller.allowsDevelopmentUpload(id), false);
 		assert.deepEqual(await queue.getPending(10), [event]); await controller.pair('NEW-PAIR'); assert.equal(metadata().connection.codingSessionId, '3');
+	});
+	test('archive index exposes only the latest timestamp from a confirmed receipt bound to its assessment', async () => {
+		const archive = (id: number, submittedAt: string, submissionConfirmed: boolean, mismatchedRequest = false): AssessmentArchive => {
+			const archiveId = randomUUID(); const requestId = randomUUID(); const recordingId = randomUUID();
+			return { version: 1, archiveId, archivedAt: '2030-01-02T00:00:00.000Z', previousPhase: 'submitted', submissionConfirmed,
+				remoteDisposition: 'unverified', metadata: { version: 1, phase: 'submitted', credentialId: archiveId, submitRequestId: requestId,
+					connection: { codingSessionId: String(id), mode: 'rails', apiOrigin: 'https://assessment.invalid',
+						uploadEndpoint: 'https://assessment.invalid/api/v2/coding_session/extension/events', credentialExpiresAt: '2030-01-02T00:00:00.000Z' },
+					localRecordingSessionIds: [recordingId],
+					serverStatus: { codingSessionId: String(id), state: 'submitted', startedAt: '2030-01-01T10:00:00.000Z', deadline: '2030-01-01T11:00:00.000Z',
+						serverTime: submittedAt, localRecordingSessionIds: [recordingId],
+						submission: { contract_version: 1, request_id: mismatchedRequest ? randomUUID() : requestId, submitted_at: submittedAt,
+							event_count: 0, recording_count: 1 } }
+				} };
+		};
+		const verifiedAt = '2030-01-01T10:51:00.000Z';
+		await queue.archiveAssessment(archive(4, verifiedAt, true));
+		await queue.archiveAssessment(archive(5, '2030-01-01T10:30:00.000Z', true));
+		await queue.archiveAssessment(archive(6, '2030-01-01T10:56:00.000Z', false));
+		await queue.archiveAssessment(archive(7, '2030-01-01T10:59:00.000Z', true, true));
+
+		const index = await queue.getAssessmentArchiveIndex();
+		assert.equal(index.lastVerifiedSubmissionAt, verifiedAt);
+		assert.equal(index.archives.filter(item => item.submissionConfirmed).length, 2);
+		assert.ok(index.archives.every(item => !Object.hasOwn(item, 'metadata') && !Object.hasOwn(item, 'receipt')));
 	});
 	test('failed fresh pairing and repeated archive attempts never overwrite the old immutable archive', async () => {
 		await active(); await controller.archive(async () => true); const db = database();

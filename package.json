@@ -158,6 +158,14 @@
         }
       }
     },
+    "keybindings": [
+      {
+        "command": "ai-developer-tracker.confirmAssessmentSubmission",
+        "key": "ctrl+k ctrl+shift+s",
+        "mac": "cmd+k cmd+shift+s",
+        "when": "aiDeveloperTracker.assessmentCanSubmit && !inQuickOpen && !terminalFocus"
+      }
+    ],
     "commands": [
       {
         "command": "ai-developer-tracker.connectCurrentAiChat",
@@ -198,6 +206,10 @@
       {
         "command": "ai-developer-tracker.showAssessmentStatus",
         "title": "AI Developer Tracker: Show Assessment Status"
+      },
+      {
+        "command": "ai-developer-tracker.viewTaskBrief",
+        "title": "AI Developer Tracker: View Task Brief"
       },
       {
         "command": "ai-developer-tracker.configureAssessmentDisclosure",

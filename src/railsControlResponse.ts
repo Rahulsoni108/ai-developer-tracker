@@ -1,9 +1,10 @@
 import { AssessmentApiError } from './assessmentApiClient';
+import { MAX_HTTPS_RESPONSE_BYTES } from './httpsEventTransport';
 
 /** Bounded control JSON, including escaped duplicate member names, without diagnostics of input. */
 export function parseRailsControlResponse(body: string, maxBytes = 32768): unknown {
 	try {
-		if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 262144 || Buffer.byteLength(body) > maxBytes) { throw new Error(); }
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_HTTPS_RESPONSE_BYTES || Buffer.byteLength(body) > maxBytes) { throw new Error(); }
 		const frames: { object: boolean; key: boolean; names: Set<string> }[] = [];
 		const tokens = /"(?:\\.|[^"\\])*"|[{}\[\]:,]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/g;
 		let end = 0;

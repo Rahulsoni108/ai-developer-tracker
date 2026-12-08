@@ -103,10 +103,14 @@ suite('Assessment workflow contract foundation', () => {
 		assert.equal(validWorkflowPolicy({ ...advertised, providers: ['cursor', 'cursor'] }, '42'), false);
 		assert.ok(validWorkflowStartRequest({ ...request(), providers: ['claude', 'cursor'] }));
 	});
+	test('accepts an explicit empty AI scope for workspace-only assessment', () => {
+		assert.ok(validWorkflowPolicy({ ...policy(), providers: [] }, '42'));
+		assert.ok(validWorkflowStartRequest({ ...request(), providers: [] }));
+	});
 	test('start intent has no ownership, timestamp or blanket privacy bypass fields', () => {
 		const good = request(); assert.ok(validWorkflowStartRequest(good));
 		for (const change of [{ candidate_id: 1 }, { coding_session_id: '42' }, { consented_at: '2030-01-01' },
-			{ privacyApproved: true }, { approval_action: 'approve_upload' }, { providers: [] },
+			{ privacyApproved: true }, { approval_action: 'approve_upload' }, { providers: null },
 			{ providers: ['codex', 'codex'] }, { providers: ['other'] }, { approved_workspace_ids: [] },
 			{ approved_workspace_ids: ['../private'] }, { approved_workspace_ids: ['a'.repeat(64), 'a'.repeat(64)] },
 			{ processing_policy_digest: 'invalid' }, { request_id: 'invalid' }]) {

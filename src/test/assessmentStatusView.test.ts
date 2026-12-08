@@ -1,12 +1,14 @@
 import * as assert from 'node:assert/strict';
 import type { AssessmentView } from '../assessmentController';
 import { canRefreshAssessmentOverview, describeAssessmentOverview } from '../assessmentStatusView';
+import { formatAssessmentStatusBar } from '../assessmentSubmissionProgress';
+import { taskBriefHtml } from '../assessmentTaskBriefView';
 
 suite('Unified assessment status', () => {
 	const deadline = '2030-01-01T10:30:00.000Z';
 	const active: AssessmentView = { state: 'active', mode: 'rails', uploadConsent: true, deadline, serverTime: '2030-01-01T10:00:00.000Z' };
 	const current = { hasConnection: true, canConnect: true, view: active };
-	const pending: AssessmentView = { ...active, state: 'submission_pending' };
+	const pending: AssessmentView = { ...active, state: 'submission_pending', submissionRequested: true };
 
 	test('shows the official deadline, active recording and optional AI together', () => {
 		const overview = describeAssessmentOverview({ ...current, recordingId: 'active-recording' });
@@ -17,6 +19,30 @@ suite('Unified assessment status', () => {
 		assert.equal(overview.submission.label, 'Not started');
 		assert.deepEqual(overview.actions, ['connect', 'submit']);
 		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canConnect: false }).actions, ['submit']);
+	});
+
+	test('offers the task brief only when the active recording has access and renders instructions as plain text', () => {
+		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canViewTaskBrief: true }).actions,
+			['connect', 'taskBrief', 'submit']);
+		assert.ok(!describeAssessmentOverview({ ...current, view: pending, canViewTaskBrief: true }).actions.includes('taskBrief'));
+		const starter = taskBriefHtml({ title: 'Task <details>', versionNumber: 3, readme: '# Example\n<details>Text & examples</details>' });
+		assert.match(starter, /Assigned version 3/);
+		assert.match(starter, /&lt;details&gt;Text &amp; examples&lt;\/details&gt;/);
+		assert.doesNotMatch(starter, /<details>|<script|<a\s/);
+		assert.match(taskBriefHtml({ title: 'Legacy task', versionNumber: 4 }), /Task instructions are unavailable for this version/);
+	});
+
+	test('shows a countdown and a five-minute cue only during the assessment window', () => {
+		assert.deepEqual(describeAssessmentOverview(current).remaining, { label: 'Waiting for verified server time', needsServerTime: true });
+		const near = { ...active, remainingMsEstimate: 300_000 };
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: near }).remaining, { label: 'About 5 min left', nearDeadline: true });
+		assert.match(formatAssessmentStatusBar(near), /About 5 min left/);
+		for (const [remainingMsEstimate, label, nearDeadline] of [[300_001, 'About 6 min left', false], [1, 'Less than 1 min left', true]] as const) {
+			assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...active, remainingMsEstimate } }).remaining, { label, nearDeadline });
+		}
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...near, state: 'recovery', captureRecovery: 'submit' } }).remaining, { label: 'Deadline reached' });
+		assert.equal(describeAssessmentOverview({ ...current, view: { ...near, state: 'submitted' } }).remaining, undefined);
+		assert.equal(describeAssessmentOverview({ ...current, view: { ...pending, remainingMsEstimate: 10_000 } }).remaining, undefined);
 	});
 
 	test('reports connection and zero captured messages independently, then shows saved replies', () => {
@@ -66,6 +92,21 @@ suite('Unified assessment status', () => {
 		assert.match(invalidReceipt.submission.detail, /receipt could not be verified/);
 	});
 
+	test('separates paused capture, first submission after expiry and prior submission intent', () => {
+		const paused: AssessmentView = { ...active, state: 'recovery', captureRecovery: 'resume', reason: 'unavailable' };
+		const resume = describeAssessmentOverview({ ...current, view: paused });
+		assert.deepEqual(resume.actions, ['resume', 'submitEvidence']);
+		assert.equal(resume.recording.label, 'Paused');
+		assert.equal(resume.submission.label, 'Not started');
+		assert.match(resume.notice, /Connection interrupted.*Resume Recording/);
+		const ended = describeAssessmentOverview({ ...current, view: { ...paused, captureRecovery: 'submit', reason: 'session_ended' } });
+		assert.deepEqual(ended.actions, ['submitEvidence']);
+		assert.equal(ended.submission.label, 'Not started');
+		assert.match(ended.notice, /capture deadline has passed/);
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...paused, captureRecovery: 'blocked' } }).actions, []);
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...pending, serverState: 'revoked' } }).actions, []);
+	});
+
 	test('shows verified completion from the controller and distinguishes a mock or archived assessment', () => {
 		const submitted = { ...active, state: 'submitted' as const };
 		const success = describeAssessmentOverview({ ...current, hasConnection: false, view: submitted });
@@ -76,7 +117,35 @@ suite('Unified assessment status', () => {
 		assert.doesNotMatch(mock.submission.detail, /receipt/);
 		const archived = describeAssessmentOverview({ ...current, hasConnection: false, view: { state: 'unpaired', mode: 'rails', uploadConsent: false,
 			archivedCount: 2, archivedUnconfirmedCount: 1, lastSubmission: { step: 'finalize', status: 'failed' } } });
-		assert.equal(archived.submission.label, 'Not started');
-		assert.deepEqual(archived.actions, ['setup']);
+		assert.deepEqual(archived.submission, { label: 'Archived locally', detail: 'Submission unconfirmed.' });
+		assert.deepEqual(archived.actions, ['pairNew']);
+	});
+
+	test('shows the archived verified receipt while offering a separate action to pair a new assessment', () => {
+		const submittedAt = '2030-01-01T10:04:05.000Z';
+		const archived: AssessmentView = { state: 'unpaired', mode: 'rails', uploadConsent: false,
+			archivedCount: 2, archivedUnconfirmedCount: 1, lastVerifiedSubmissionAt: submittedAt };
+		const idle = describeAssessmentOverview({ ...current, hasConnection: false, view: archived });
+		assert.equal(idle.submission.label, 'Last submitted assessment');
+		assert.match(idle.submission.detail, /Server receipt verified/);
+		assert.ok(idle.submission.detail.includes(new Date(submittedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })));
+		assert.equal(idle.previousSubmission, undefined);
+		assert.deepEqual(idle.actions, ['pairNew']);
+		assert.equal(canRefreshAssessmentOverview({ ...current, hasConnection: false, view: archived }), false);
+
+		const paired = describeAssessmentOverview({ ...current, view: { ...archived, state: 'paired' } });
+		assert.equal(paired.submission.label, 'Not started');
+		assert.deepEqual(paired.previousSubmission, idle.submission);
+		assert.deepEqual(paired.actions, ['setup']);
+
+		const attempting = describeAssessmentOverview({ ...current, view: { ...pending, lastVerifiedSubmissionAt: submittedAt } });
+		assert.equal(attempting.submission.label, 'Needs attention');
+		assert.deepEqual(attempting.previousSubmission, idle.submission);
+		assert.deepEqual(attempting.actions, ['retry']);
+
+		const mock = describeAssessmentOverview({ ...current, hasConnection: false, view: { ...archived, mode: 'mock' } });
+		assert.equal(mock.submission.label, 'Archived locally');
+		assert.equal(mock.previousSubmission, undefined);
+		assert.doesNotMatch(mock.submission.detail, /receipt verified/);
 	});
 });

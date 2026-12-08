@@ -19,9 +19,9 @@ suite('Assessment lifecycle foundation', () => {
 			recordingDialogs++; onReview(); return recordingConsent;
 		});
 	}
-	function newController(): void {
+	function newController(clock?: () => { monotonic: bigint; wall: number }): void {
 		controller = new AssessmentController(mock, store, recording, evidence, async host => { assert.equal(host, 'assessment.invalid'); uploadDialogs++; return uploadConsent; },
-			view => views.push(view), 100);
+			view => views.push(view), 100, undefined, undefined, undefined, undefined, undefined, clock);
 	}
 	const metadata = () => state.get(ASSESSMENT_METADATA_KEY) as AssessmentMetadata;
 	async function paired(): Promise<void> { await controller.pair('DUMMY-PAIR'); assert.equal(controller.view.state, 'paired'); }
@@ -256,8 +256,60 @@ suite('Assessment lifecycle foundation', () => {
 			const timeout = setTimeout(() => reject(new Error('Capture did not stop at deadline')), 1000);
 			const listener = recording.addLifecycleListener({ prepare: async () => {}, started: () => {}, cancelled: () => {}, stopped: () => { clearTimeout(timeout); listener.dispose(); resolve(); } });
 		});
-		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(recording.isRecording, false); assert.equal(controller.view.state, 'recovery');
+		assert.equal(controller.view.captureRecovery, 'submit'); assert.equal(controller.view.submissionRequested, undefined);
 		assert.equal(metadata().serverStatus.deadline, deadline); assert.equal(submits, 0);
+	});
+
+	test('rechecks the countdown after clock changes and sleep without changing the official deadline', async () => {
+		await controller.dispose(); recording.dispose();
+		const clock = { monotonic: 0n, wall: Date.parse('2040-01-01T00:00:00Z') };
+		newRecording(); newController(() => ({ ...clock }));
+		await controller.initialize(); await paired(); await controller.start();
+		const deadline = controller.view.deadline;
+		assert.equal(controller.view.remainingMsEstimate, 3_600_000);
+
+		clock.monotonic += 60_000_000_000n;
+		clock.wall += 60_000;
+		serverTime += 60_000;
+		assert.equal(controller.view.remainingMsEstimate, 3_540_000);
+
+		clock.wall -= 2 * 60_000;
+		assert.equal(controller.view.remainingMsEstimate, undefined);
+		const getStatus = mock.getStatus.bind(mock);
+		mock.getStatus = async () => { throw new AssessmentApiError('unavailable'); };
+		await controller.checkDeadlineClock();
+		assert.equal(controller.view.remainingMsEstimate, undefined);
+		assert.equal(recording.isRecording, true);
+		mock.getStatus = getStatus;
+		await controller.checkDeadlineClock();
+		assert.equal(controller.view.remainingMsEstimate, 3_540_000);
+
+		// Some hosts stop advancing the monotonic clock while the machine sleeps.
+		clock.wall += 3_550_000; serverTime += 3_550_000;
+		assert.equal(controller.view.remainingMsEstimate, undefined);
+		await controller.checkDeadlineClock();
+		assert.equal(recording.isRecording, false);
+		assert.equal(controller.view.captureRecovery, 'submit');
+		assert.equal(controller.view.deadline, deadline);
+		assert.equal(starts, 1); assert.equal(submits, 0);
+	});
+
+	test('a paused recording switches to first submission as the original deadline passes', async () => {
+		await paired(); const start = mock.startOrResume.bind(mock);
+		mock.startOrResume = async (...args) => ({ ...await start(...args), deadline: new Date(serverTime + 60).toISOString() });
+		await controller.start();
+		controller.reportCaptureInterruption(recording.sessionId!, 'timeout'); recording.stop();
+		assert.equal(controller.view.captureRecovery, 'resume');
+		assert.equal(controller.view.reason, 'unavailable');
+		assert.equal(controller.view.submissionRequested, undefined);
+		await new Promise<void>((resolve, reject) => {
+			const timeout = setTimeout(() => { watch.dispose(); reject(new Error('Deadline did not update the paused view')); }, 1000);
+			const watch = controller.observeView(view => {
+				if (view.captureRecovery === 'submit') { clearTimeout(timeout); watch.dispose(); resolve(); }
+			});
+		});
+		assert.equal(submits, 0);
 	});
 
 	test('network start failure and missing authentication never activate recording', async () => {
@@ -362,6 +414,8 @@ suite('Assessment lifecycle foundation', () => {
 		await paired(); await controller.start(); pending = 1; total = 1; await controller.stopAndSubmit();
 		await controller.dispose(); recording.dispose(); newRecording(); newController(); await controller.initialize();
 		await controller.showStatus(); assert.equal(controller.view.state, 'submission_pending');
+		assert.equal(controller.view.submissionRequested, true);
+		assert.equal(controller.view.captureRecovery, undefined);
 		assert.equal(controller.view.reason, 'recovery_required'); assert.equal(recording.isRecording, false);
 	});
 	test('throwing diagnostic observers cannot block submission or expose sensitive exception text', async () => {

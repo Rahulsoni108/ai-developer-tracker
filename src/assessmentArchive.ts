@@ -18,6 +18,8 @@ export interface AssessmentArchive {
 }
 export interface AssessmentArchiveIndex {
 	archives: { archiveId: string; assessmentKey: string; recordingSessionIds: string[]; submissionConfirmed: boolean }[];
+	/** Only the timestamp from the latest verified Rails receipt is exposed to status UI. */
+	lastVerifiedSubmissionAt?: string;
 }
 export { assessmentArchiveKey } from './assessmentStorage';
 export interface AssessmentArchiveStorage {

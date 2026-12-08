@@ -5,11 +5,12 @@ import type { WorkspaceFolder } from 'vscode';
 import type { FileTracker } from './fileTracker';
 
 /** Fixed codes only. No IDs, tokens, folder names, paths, responses or evidence. */
-export type AssessmentStartStep = 'workflow_preflight' | 'provider_unavailable' | 'requested' | 'manual_recording_active' | 'recording_start_pending' | 'credential_check' | 'server_status' | 'recording_consent'
-	| 'recording_consent_declined' | 'request_cancelled' | 'maintenance_active' | 'storage_unavailable' | 'workspace_required'
-	| 'workspace_storage_overlap' | 'workspace_approval' | 'workspace_approved' | 'workspace_changed' | 'workspace_unavailable'
-	| 'workspace_not_approved' | 'local_storage' | 'diff_baseline' | 'assessment_authorization' | 'upload_consent'
-	| 'binding_write' | 'rails_start' | 'binding_validation' | 'evidence_consent' | 'recording_activation' | 'assessment_active';
+export const ASSESSMENT_START_STEPS = ['workflow_preflight', 'requested', 'manual_recording_active', 'recording_start_pending', 'credential_check', 'server_status', 'recording_consent',
+	'recording_consent_declined', 'request_cancelled', 'maintenance_active', 'storage_unavailable', 'workspace_required',
+	'workspace_storage_overlap', 'workspace_approval', 'workspace_approved', 'workspace_changed', 'workspace_unavailable', 'workspace_selection_required',
+	'workspace_not_approved', 'local_storage', 'diff_baseline', 'assessment_authorization', 'upload_consent',
+	'binding_write', 'rails_start', 'binding_validation', 'evidence_consent', 'recording_activation', 'assessment_active'] as const;
+export type AssessmentStartStep = (typeof ASSESSMENT_START_STEPS)[number];
 export interface AssessmentStartDiagnostic { step: AssessmentStartStep; status: 'running' | 'failed' | 'active'; reason?: AssessmentFailure }
 export class AssessmentStartBlocked extends AssessmentApiError {
 	constructor(readonly step: AssessmentStartStep, reason: AssessmentFailure = 'consent_required') { super(reason); }
@@ -17,35 +18,36 @@ export class AssessmentStartBlocked extends AssessmentApiError {
 
 export async function checkAssessmentWorkspace(folders: readonly WorkspaceFolder[] | undefined,
 	checkStorage: (folders: readonly WorkspaceFolder[]) => Promise<void>): Promise<readonly WorkspaceFolder[]> {
-	if (!folders?.length || folders.some(folder => folder.uri.scheme !== 'file')) { throw new AssessmentStartBlocked('workspace_required'); }
+	if (!folders?.length) { throw new AssessmentStartBlocked('workspace_required'); }
+	if (folders.length > 1) { throw new AssessmentStartBlocked('workspace_selection_required'); }
+	const [folder] = folders;
+	if (folder.uri.scheme !== 'file') { throw new AssessmentStartBlocked('workspace_required'); }
 	try {
-		await Promise.all(folders.map(async ({ uri }) => {
-			if (!(await stat(uri.fsPath)).isDirectory()) { throw new Error('Expected a workspace directory'); }
-			await access(uri.fsPath, constants.R_OK);
-		}));
+		if (!(await stat(folder.uri.fsPath)).isDirectory()) { throw new Error('Expected a workspace directory'); }
+		await access(folder.uri.fsPath, constants.R_OK);
 	} catch { throw new AssessmentStartBlocked('workspace_unavailable'); }
 	try { await checkStorage(folders); }
 	catch { throw new AssessmentStartBlocked('workspace_storage_overlap', 'storage'); }
 	return folders;
 }
 
-export const OPEN_ASSESSMENT_FOLDER = 'Open Folder';
+export const OPEN_ASSESSMENT_FOLDER = 'Open Assessment Folder';
 export const ASSESSMENT_START_APPROVAL = 'Agree & Start Assessment';
 export interface AssessmentStartRecovery {
 	message: string;
-	action: typeof OPEN_ASSESSMENT_FOLDER | 'Retry Connection' | 'Check Again' | 'Show Assessment Status';
+	action: typeof OPEN_ASSESSMENT_FOLDER | 'Retry Connection' | 'Show Assessment Status';
 }
 
 export function assessmentStartRecovery(diagnostic: AssessmentStartDiagnostic): AssessmentStartRecovery {
 	switch (diagnostic.step) {
+		case 'workspace_selection_required':
+			return { message: 'Choose the assigned assessment folder to open it in its own window. Then run Set Up Assessment there.', action: OPEN_ASSESSMENT_FOLDER };
 		case 'workspace_required':
 		case 'workspace_storage_overlap':
 		case 'workspace_unavailable':
 		case 'workspace_not_approved':
 		case 'workspace_changed':
 			return { message: 'Open the readable local folder assigned for your assessment, then run Set Up Assessment again.', action: OPEN_ASSESSMENT_FOLDER };
-		case 'provider_unavailable':
-			return { message: 'This editor could not find a compatible AI provider for the assessment. Install or enable a provider supported by your organizer, then check again.', action: 'Check Again' };
 		case 'server_status':
 		case 'workflow_preflight':
 			if (diagnostic.reason === 'unavailable') {
@@ -59,10 +61,10 @@ export function assessmentStartRecovery(diagnostic: AssessmentStartDiagnostic): 
 }
 
 /** The candidate sees local paths in the review. Diagnostic logs use only the fixed step codes. */
-export function formatAssessmentStartReview(folders: readonly WorkspaceFolder[], permissionNotice: string, deadline?: string): string {
-	return 'Connection verified with the assessment server.\n\nWorkspace ready. Check that this is the assigned project before starting.\n'
-		+ folders.map(folder => folder.uri.fsPath).join('\n') + '\n\n'
-		+ (deadline ? `The official deadline remains ${new Date(deadline).toLocaleString()}.\n\n`
+export function formatAssessmentStartReview(folder: WorkspaceFolder, permissionNotice: string, deadline?: string): string {
+	return 'Connection verified with the assessment server.\n\nOnly this folder is approved for recording. Check that it is the assigned project.\n'
+		+ folder.uri.fsPath + '\n\n'
+		+ (deadline ? `The official deadline remains ${new Date(deadline).toLocaleString()}. Recording resumes from the current workspace state. Activity during the pause is excluded.\n\n`
 			: 'The official timer starts after you agree and the server authorizes the start.\n\n')
 		+ permissionNotice;
 }
@@ -70,7 +72,6 @@ export function formatAssessmentStartReview(folders: readonly WorkspaceFolder[],
 export function describeAssessmentStart(value: AssessmentStartDiagnostic): string {
 	const actions: Partial<Record<AssessmentStartStep, string>> = {
 		workflow_preflight: 'Check the assessment connection and ask your organizer to confirm the required permissions policy.',
-		provider_unavailable: 'Install or enable a supported AI provider for this assessment, then run Set Up Assessment again.',
 		manual_recording_active: 'A separate manual recording is active. Run Stop Recording (Without Submitting), wait for local writes to drain, then run Start Assessment again. Existing evidence is retained and will not be attached to the assessment.',
 		recording_start_pending: 'Another local recording is still being prepared. Finish or cancel its dialog, or run Stop Recording (Without Submitting), then retry Start Assessment. No existing recording will be adopted.',
 		recording_consent_declined: 'Run Start Assessment again and approve recording only if you agree.',
@@ -79,6 +80,7 @@ export function describeAssessmentStart(value: AssessmentStartDiagnostic): strin
 		maintenance_active: 'Wait for local data maintenance to finish, then retry.',
 		storage_unavailable: 'Use Show Local Queue Health, resolve storage/key availability, then reload.',
 		workspace_required: 'Open the approved local assessment folder in this host, then retry.',
+		workspace_selection_required: 'Choose the assigned assessment folder and run Set Up Assessment in its own window.',
 		workspace_storage_overlap: 'Open an assessment folder outside the extension storage directory.',
 		workspace_approval: 'Workspace indexing is still running. Check this host’s workspace and its read permissions.',
 		workspace_unavailable: 'Check that every assessment folder exists locally and can be read, then retry.',
@@ -104,12 +106,13 @@ export function describeAssessmentStart(value: AssessmentStartDiagnostic): strin
 export async function approveRecordingWorkspaces(folders: readonly WorkspaceFolder[], tracker: Pick<FileTracker, 'selectWorkspaces' | 'getApprovedFolders'>,
 	current: () => boolean, getFolders: () => readonly WorkspaceFolder[] | undefined, report: (step: AssessmentStartStep) => void): Promise<boolean> {
 	if (!current()) { report('request_cancelled'); return false; }
+	const same = (other: readonly WorkspaceFolder[]) => other.length === folders.length
+		&& folders.every(folder => other.some(candidate => candidate.uri.toString() === folder.uri.toString()));
+	if (!same(getFolders() ?? [])) { report('workspace_changed'); return false; }
 	report('workspace_approval');
 	try { await tracker.selectWorkspaces(folders); }
 	catch (error) { report('workspace_unavailable'); throw error; }
 	if (!current()) { report('request_cancelled'); return false; }
-	const same = (other: readonly WorkspaceFolder[]) => other.length === folders.length
-		&& folders.every(folder => other.some(candidate => candidate.uri.toString() === folder.uri.toString()));
 	if (!same(getFolders() ?? [])) { report('workspace_changed'); return false; }
 	if (!same(tracker.getApprovedFolders())) { report('workspace_not_approved'); return false; }
 	report('workspace_approved'); return true;

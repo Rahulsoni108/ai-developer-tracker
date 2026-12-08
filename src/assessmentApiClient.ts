@@ -21,16 +21,24 @@ export interface AssessmentServerStatus {
 	localRecordingSessionIds: string[];
 }
 export interface AssessmentAuthentication { connection: AssessmentConnection; credential: string }
+export interface AssessmentTaskBrief {
+	title: string;
+	versionNumber: number;
+	specification?: { requirements: string; acceptanceCriteria: string };
+	readme?: string;
+}
 export interface AssessmentApiClient {
 	readonly mode: 'mock' | 'rails' | 'unavailable';
-	pair(code: string, signal: AbortSignal): Promise<{ connection: AssessmentConnection; credential: string; status: AssessmentServerStatus }>;
+	pair(code: string, signal: AbortSignal, reconnect?: Pick<AssessmentConnection, 'apiOrigin' | 'codingSessionId'>): Promise<{ connection: AssessmentConnection; credential: string; status: AssessmentServerStatus }>;
 	startOrResume(auth: AssessmentAuthentication, request: { requestId: string; localRecordingSessionId: string }, signal: AbortSignal): Promise<AssessmentServerStatus>;
 	revokeCredential?(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void>;
 	getStatus(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AssessmentServerStatus>;
+	getTaskBrief?(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AssessmentTaskBrief>;
 	submit(auth: AssessmentAuthentication, request: { requestId: string; localRecordingSessionIds: string[]; retainedEventCount: number; finalization?: AssessmentFinalizationRequest }, signal: AbortSignal): Promise<AssessmentServerStatus>;
 }
-export type AssessmentFailure = 'unavailable' | 'rejected' | 'authentication' | 'protocol' | 'storage' | 'consent_required'
-	| 'finalization_unavailable' | 'recording_busy' | 'evidence_pending' | 'cancelled' | 'session_ended' | 'recovery_required';
+export const ASSESSMENT_FAILURES = ['unavailable', 'rejected', 'authentication', 'protocol', 'storage', 'consent_required',
+	'finalization_unavailable', 'recording_busy', 'evidence_pending', 'cancelled', 'session_ended', 'recovery_required'] as const;
+export type AssessmentFailure = (typeof ASSESSMENT_FAILURES)[number];
 export class AssessmentApiError extends Error {
 	constructor(readonly code: AssessmentFailure) { super('Assessment operation could not complete.'); }
 }

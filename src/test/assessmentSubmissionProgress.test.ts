@@ -3,15 +3,16 @@ import type { AssessmentView } from '../assessmentController';
 import { createSubmissionCommand, describeSubmission, formatAssessmentStatusBar, type SubmissionUi } from '../assessmentSubmissionProgress';
 
 suite('Assessment submission progress UX', () => {
-	const pending = (reason?: AssessmentView['reason']): AssessmentView => ({ state: 'submission_pending', mode: 'rails', uploadConsent: false,
+	const pending = (reason?: AssessmentView['reason']): AssessmentView => ({ state: 'submission_pending', submissionRequested: true, mode: 'rails', uploadConsent: false,
 		pendingEvents: 0, ...(reason ? { reason } : {}) });
 	function harness(initial = pending()) {
-		let view = initial; let calls = 0; let preparations = 0; let statusCalls = 0;
+		let view = initial; let calls = 0; let preparations = 0; let statusCalls = 0; let requestId = 'first-request';
 		const listeners = new Set<(value: AssessmentView) => void>();
 		const progress: string[] = []; const warnings: { message: string; actions: readonly string[] }[] = []; const info: string[] = [];
 		const choices: (string | undefined)[] = [];
 		const emit = (value: AssessmentView) => { view = value; listeners.forEach(listener => listener(value)); };
-		const controller = { get view() { return view; }, observeView(listener: (value: AssessmentView) => void) {
+		const controller = { get view() { return view; }, get pendingSubmissionRequestId() { return view.submissionRequested ? requestId : undefined; },
+			observeView(listener: (value: AssessmentView) => void) {
 			listeners.add(listener); return { dispose: () => { listeners.delete(listener); } };
 		}, stopAndSubmit: async () => { calls++; await work(); } };
 		let work: () => Promise<void> = async () => {};
@@ -20,6 +21,7 @@ suite('Assessment submission progress UX', () => {
 			info: async message => { info.push(message); }, showStatus: async () => { statusCalls++; } };
 		const command = createSubmissionCommand(controller, async () => { preparations++; }, ui);
 		return { command, controller, ui, emit, progress, warnings, info, choices, listeners, setWork: (task: () => Promise<void>) => { work = task; },
+			setRequestId: (id: string) => { requestId = id; },
 			get calls() { return calls; }, get preparations() { return preparations; }, get statusCalls() { return statusCalls; } };
 	}
 
@@ -77,6 +79,13 @@ suite('Assessment submission progress UX', () => {
 		const second = h.command(); assert.notEqual(second, first); await second;
 		assert.equal(h.calls, 2); assert.equal(h.info.length, 1); assert.equal(h.listeners.size, 0);
 		dismiss(undefined); await first;
+	});
+
+	test('a stale retry notification cannot submit a different assessment', async () => {
+		const h = harness(pending('unavailable'));
+		h.ui.warn = async () => { h.setRequestId('second-request'); return 'Retry Stop & Submit'; };
+		await h.command();
+		assert.equal(h.calls, 1);
 	});
 
 	test('authentication failure offers status and access recovery, without encouraging reset, re-pairing or blind retries', async () => {

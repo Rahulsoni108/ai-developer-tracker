@@ -1,11 +1,52 @@
 import { GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND } from '../assessmentDisclosureCommands';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, formatAssessmentStatus } from '../assessmentCommands';
+import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, CONFIRM_ASSESSMENT_SUBMISSION_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, assessmentServerAddress, createAssessmentSetupCommands, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
 
 suite('Assessment VS Code commands', () => {
+	test('accepts a copied HTTPS origin and rejects additional URL components', () => {
+		assert.equal(assessmentServerAddress('  https://assessment.example.test/  '), 'https://assessment.example.test');
+		for (const value of ['ABCD-EFGH-JKLM-NPQR', 'http://assessment.example.test', 'https://assessment.example.test/api',
+			'https://user@assessment.example.test', 'https://assessment.example.test/?key=value', 'https://assessment.example.test/#setup']) {
+			assert.equal(assessmentServerAddress(value), undefined);
+		}
+	});
+	test('prompts a fresh editor for the assessment server before asking for a pairing code', async () => {
+		const controller = {
+			mode: 'unavailable' as const, hasUnfinishedConnection: false, canReconnect: false,
+			view: { state: 'unpaired' as const, uploadConsent: false },
+			pair: async () => assert.fail('must not pair without a configured server'),
+			start: async () => assert.fail('must not start without pairing'),
+		};
+		let prompts = 0;
+		const commands = createAssessmentSetupCommands(controller, false, {
+			configureServer: async () => { prompts++; },
+			readCode: () => assert.fail('must not ask for a code during server setup'),
+			confirmMock: async () => false,
+			info: () => {}, warn: () => {}, recoverStart: async () => false,
+		});
+		await commands.setup();
+		assert.equal(prompts, 1);
+	});
+	test('guided setup stops in the original multi-root window before reading a pairing code', async () => {
+		const controller = {
+			mode: 'rails' as const, hasUnfinishedConnection: false, canReconnect: false,
+			view: { state: 'unpaired' as const, uploadConsent: false },
+			pair: async () => assert.fail('Pairing belongs in the selected folder window'),
+			start: async () => assert.fail('Starting belongs in the selected folder window'),
+		};
+		let selections = 0;
+		const commands = createAssessmentSetupCommands(controller, false, {
+			prepareWorkspace: async () => { selections++; return false; },
+			readCode: () => assert.fail('Must not ask for a code in the multi-root window'),
+			confirmMock: async () => false,
+			info: () => {}, warn: () => {}, recoverStart: async () => false,
+		});
+		await commands.setup();
+		assert.equal(selections, 1);
+	});
 	test('registers assessment and archive commands and defaults to an unpaired non-recording state without a backend', async function () {
 		this.timeout(15000);
 		const findStatusTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
@@ -34,8 +75,17 @@ suite('Assessment VS Code commands', () => {
 		assert.equal(commands.find(command => command.command === 'ai-developer-tracker.startRecording')!.title, 'AI Developer Tracker: Start Recording (Manual / Development)');
 		assert.equal(commands.find(command => command.command === 'ai-developer-tracker.stopRecording')!.title, 'AI Developer Tracker: Stop Recording (Without Submitting)');
 	});
+	test('the submission shortcut targets confirmation and is inactive without an eligible recording', async () => {
+		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker');
+		assert.ok(extension);
+		const binding = extension.packageJSON.contributes.keybindings.find((item: { command: string }) => item.command === CONFIRM_ASSESSMENT_SUBMISSION_COMMAND);
+		assert.equal(binding.key, 'ctrl+k ctrl+shift+s');
+		assert.equal(binding.mac, 'cmd+k cmd+shift+s');
+		assert.match(binding.when, /aiDeveloperTracker\.assessmentCanSubmit/);
+		await vscode.commands.executeCommand(CONFIRM_ASSESSMENT_SUBMISSION_COMMAND);
+	});
 	test('status text makes pending submission and mock timing limitations explicit without connection identifiers', () => {
-		const text = formatAssessmentStatus({ state: 'submission_pending', mode: 'mock', uploadConsent: false, pendingEvents: 2,
+		const text = formatAssessmentStatus({ state: 'submission_pending', submissionRequested: true, mode: 'mock', uploadConsent: false, pendingEvents: 2,
 			serverTime: '2030-01-01T00:00:00Z', deadline: '2030-01-01T01:00:00Z' });
 		assert.ok(text.includes('LOCAL MOCK ONLY')); assert.ok(text.includes('Submission is not confirmed'));
 		assert.ok(text.includes('offline time is unverified')); assert.equal(text.includes('codingSessionId'), false);
@@ -49,13 +99,13 @@ suite('Assessment VS Code commands', () => {
 		assert.ok(formatAssessmentStatus({ state: 'unpaired', mode: 'mock', uploadConsent: false }).includes('LOCAL MOCK ONLY'));
 	});
 	test('pending submission displays the safe failed stage and an explicit recovery action', () => {
-		const text = formatAssessmentStatus({ state: 'submission_pending', mode: 'rails', uploadConsent: false, reason: 'recovery_required',
+		const text = formatAssessmentStatus({ state: 'submission_pending', submissionRequested: true, mode: 'rails', uploadConsent: false, reason: 'recovery_required',
 			lastSubmission: { step: 'freeze_manifest', status: 'failed', reason: 'recovery_required' } });
 		assert.ok(text.includes('Last submission attempt: failed; step: freeze_manifest; code: recovery_required.'));
 		assert.ok(text.includes('Retry Stop & Submit')); assert.equal(text.includes('submission is in progress'), false);
 	});
 	test('status distinguishes live submission, idle recovery and confirmed completion', () => {
-		const pending: AssessmentView = { state: 'submission_pending', mode: 'rails', uploadConsent: true,
+		const pending: AssessmentView = { state: 'submission_pending', submissionRequested: true, mode: 'rails', uploadConsent: true,
 			lastSubmission: { step: 'drain_uploads', status: 'running' } };
 		assert.match(formatAssessmentStatus(pending), /^Assessment: submission needs recovery/);
 		assert.match(formatAssessmentStatus({ ...pending, submissionInProgress: true }), /^Assessment: submitting — uploading approved evidence/);
@@ -67,7 +117,15 @@ suite('Assessment VS Code commands', () => {
 		const text = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false, archivedCount: 1, archivedUnconfirmedCount: 1 });
 		assert.ok(text.includes('Ready to pair a new assessment')); assert.ok(text.includes('submission unconfirmed'));
 		assert.ok(text.includes('does not submit')); assert.equal(text.includes('Server deadline'), false); assert.equal(text.includes('successfully submitted'), false);
-		assert.ok(formatAssessmentStatus({ state: 'recovery', mode: 'rails', uploadConsent: false }).includes('does not prove'));
+		assert.ok(formatAssessmentStatus({ state: 'recovery', mode: 'rails', uploadConsent: false }).includes('Open Assessment Status for the next step'));
+	});
+	test('assessment status tooltip retains verified submission time after the archived connection is released', () => {
+		const submittedAt = '2030-01-01T10:04:05.000Z';
+		const text = formatAssessmentStatus({ state: 'unpaired', mode: 'rails', uploadConsent: false,
+			archivedCount: 1, lastVerifiedSubmissionAt: submittedAt });
+		assert.match(text, /Last submitted assessment\. Server receipt verified/);
+		assert.ok(text.includes(new Date(submittedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })));
+		assert.doesNotMatch(text, /Server deadline/);
 	});
 	test('registers the assessment origin in the active manifest and reads the user setting through the activation key', async () => {
 		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker');

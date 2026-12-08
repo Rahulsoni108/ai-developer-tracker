@@ -1,4 +1,5 @@
 import { AssessmentWorkflowConsent, type AssessmentWorkflowLifecycle } from './assessmentWorkflowConsent';
+import { WORKSPACE_ONLY_APPROVAL } from './assessmentWorkflowContract';
 import { RailsWorkflowConsentClient } from './railsWorkflowConsentClient';
 import { ManagedCodexCapture } from './managedCodexCapture';
 import { NativeCodexCapture } from './nativeCodexCapture';
@@ -26,6 +27,7 @@ import { AssessmentDisclosureConsent } from './assessmentDisclosureConsent';
 import { RailsDisclosureConsentClient } from './railsDisclosureConsentClient';
 import { approveRecordingWorkspaces, ASSESSMENT_START_APPROVAL, AssessmentStartBlocked, checkAssessmentWorkspace,
 	describeAssessmentStart, formatAssessmentStartReview, OPEN_ASSESSMENT_FOLDER, type AssessmentStartStep } from './assessmentStartDiagnostics';
+import { openAssessmentFolder } from './assessmentWorkspacePicker';
 import { AssessmentEvidenceConsent } from './assessmentEvidenceConsent';
 import { RailsAssessmentApiClient } from './railsAssessmentApiClient';
 import { AssessmentEventDelivery } from './assessmentEventDelivery';
@@ -200,7 +202,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		return folders;
 	};
 	const recording: RecordingController = new RecordingController(statusBar, async (isCurrentRequest): Promise<boolean> => {
-		const assessmentStart = activeAssessment?.workflowStartPending;
+		const assessmentStart = activeAssessment?.assessmentStartPending;
 		if (!assessmentStart && activeLocalData?.busy) {
 			traceRecordingStart('maintenance_active');
 			void vscode.window.showWarningMessage('Local data maintenance is in progress. Retry Start Recording afterward.'); return false;
@@ -225,7 +227,8 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 		}
 		traceRecordingStart('recording_consent');
-		const consent = assessmentStart ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
+		const workflowConsent = assessmentStart && activeAssessment?.mode === 'rails';
+		const consent = workflowConsent ? (await activeWorkflow?.confirmRecording(isCurrentRequest) ? 'Start Recording' : undefined) : await vscode.window.showInformationMessage(
 			'Start recording file activity in all workspace folders?',
 			{ modal: true, detail: `Folders: ${folders.map(folder => folder.name).join(', ')}\n\nFile activity metadata, initial code baselines, and incremental source-code diffs are saved locally in encrypted SQLite after privacy filtering. Captured code is sensitive. JSONL diagnostics contain safe metadata only. Sensitive/generated paths and configured size limits are excluded. Recording consent does not authorize uploads. Transmitting sanitized evidence requires separate endpoint-scoped upload consent.\n\nWhen enabled, local Codex session metadata is discovered only during recording. Associations require separate confirmation. Conversation and tool content is captured only after a separate explicit consent dialog.` },
 			'Start Recording'
@@ -298,7 +301,8 @@ export async function activate(context: vscode.ExtensionContext) {
 		view => {
 			const state = view.state === 'ready' && view.readers.some(reader => reader.state === 'interrupted')
 				? 'ready (some readers interrupted)' : view.state.replace(/_/g, ' ');
-			const canConnect = activeAssessment?.mode === 'rails' && (view.state === 'not_connected' || view.state === 'interrupted');
+			const canConnect = activeAssessment?.mode === 'rails' && activeWorkflow?.hasApprovedAiProviders(recording.sessionId)
+				&& (view.state === 'not_connected' || view.state === 'interrupted');
 			aiCaptureStatus.command = canConnect ? CONNECT_AI_CHAT_COMMAND : AI_CAPTURE_STATUS_COMMAND;
 			aiCaptureStatus.text = view.state === 'not_connected' && canConnect ? `$(comment-discussion) ${CONNECT_AI_CHAT_ACTION}`
 				: `AI capture: ${state} | ${view.prompts} prompts / ${view.responses} responses`;
@@ -314,7 +318,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
 			const view = captureHealth.view;
 			const id = recording.sessionId;
-			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id)) {
+			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id) && activeWorkflow?.hasApprovedAiProviders(id)) {
 				void vscode.window.showInformationMessage(describeAiCaptureHealth(view), CONNECT_AI_CHAT_ACTION).then(selected => {
 					if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id) { void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); }
 				});
@@ -326,6 +330,10 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (!recording.isRecording || !id || !activeAssessment?.isAssociatedSession(id)) { void vscode.window.showInformationMessage('Start the paired assessment before connecting an AI session.'); return; }
 			const workflow = activeWorkflow;
 			if (!workflow) { void vscode.window.showInformationMessage('There are no supported AI chat connections for this recording. You can continue your assessment.'); return; }
+			if (!workflow.hasApprovedAiProviders(id)) {
+				void vscode.window.showInformationMessage('This recording is approved for workspace activity only. You can continue your assessment.');
+				return;
+			}
 			if (connectingAssessmentChat) { return; }
 			connectingAssessmentChat = true;
 			try {
@@ -843,8 +851,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		await activeWorkflow?.flush();
 	};
 	const mockAssessments = vscode.workspace.getConfiguration('ai-developer-tracker.assessment.mock').inspect<boolean>('enabled')?.globalValue === true;
-	const assessmentOrigin = (vscode.workspace.getConfiguration('ai-developer-tracker.assessment').get<string>('apiOrigin')
-		|| vscode.workspace.getConfiguration('ai-developer-tracker.assessment').inspect<string>('apiOrigin')?.globalValue) ?? '';
+	const assessmentOrigin = vscode.workspace.getConfiguration('ai-developer-tracker.assessment').inspect<string>('apiOrigin')?.globalValue ?? '';
 	let assessmentApi: MockAssessmentApiClient | RailsAssessmentApiClient | UnavailableAssessmentApiClient = new UnavailableAssessmentApiClient();
 	if (mockAssessments) { assessmentApi = new MockAssessmentApiClient(); }
 	else if (assessmentOrigin) {
@@ -886,9 +893,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		disableDevelopmentUploads: async () => { await activeUploads?.disable(); }
 	}, async hostname => (await vscode.window.showWarningMessage(`Allow assessment uploads to ${hostname}?`, { modal: true,
 		detail: `Separate upload consent: sanitized code, diffs, AI conversations and tool activity may be transmitted for this paired assessment. Recording consent alone does not allow uploads.\n\nSelected workspace identifiers: ${tracker.getApprovedFolders().map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')).join(', ')}\nEvent categories: ${PRIVACY_EVENT_TYPES.join(', ')}\nScope: assessment_evidence (assessment-evidence.v1), limited to this assessment/recording and destination. Expires at the earliest server assessment deadline, credential expiry or revocation. Disable Uploads revokes consent; Stop & Submit closes the capture window after local writes drain.\n\n${mockAssessments ? 'Local mock only: no evidence is transmitted.' : 'The pinned R4.2D Rails contract sends only encrypted-queue events with verifiable capture-time approvals and matching scoped receipts. A receipt alone never authorizes an event. Stop & Submit freezes evidence, closes capture windows, uploads approved events and requests Rails finalization. Success requires a verified durable submission receipt before the original deadline.'} Reload requires fresh upload consent; Codex/Claude content still requires separate source approval.` }, 'Allow Assessment Uploads')) === 'Allow Assessment Uploads',
-	view => { if (['paired', 'unpaired'].includes(view.state)) { captureHealth.clearStopped(); }
-		assessmentStatus.text = formatAssessmentStatusBar(view);
-		assessmentStatus.tooltip = formatAssessmentStatus(view); if (view.state === 'unpaired' && !view.archivedCount) { assessmentStatus.hide(); } else { assessmentStatus.show(); } }, 10000, assessmentConsents, assessmentDelivery, value => output.appendLine(describeAssessmentStart(value)), workflowLifecycle,
+	view => { if (['paired', 'unpaired'].includes(view.state)) { captureHealth.clearStopped(); } }, 10000, assessmentConsents, assessmentDelivery, value => output.appendLine(describeAssessmentStart(value)), workflowLifecycle,
 	value => output.appendLine(`Assessment submission: ${value.status}; step: ${value.step}${value.reason ? '; code: ' + value.reason : ''}.`));
 	activeAssessment = assessment;
 	const disclosureClient = queue && assessmentApi instanceof RailsAssessmentApiClient ? new RailsDisclosureConsentClient() : undefined;
@@ -910,9 +915,9 @@ export async function activate(context: vscode.ExtensionContext) {
 	if (processorPolicyClient) { context.subscriptions.push(processorPolicyClient); }
 	const processingConsent = queue && processingClient ? new AssessmentProcessingConsent(context.secrets, queue, processingClient, approvedAssessmentSources, scope => processorPolicyClient!.get(scope.auth, AbortSignal.timeout(10000))) : undefined;
 	if (queue && assessmentApi instanceof RailsAssessmentApiClient && processingConsent) {
-		const messages = { ready: 'Assessment permissions ready. Use Connect Current AI Chat for an existing supported chat, or Launch Assessment AI Session for a tracked launch.',
+		const messages = { ready: 'Assessment permissions ready.',
 			source_ready: 'Assessment AI source authorization confirmed. Reader initialization is still required before capture-ready.', source_blocked: 'Assessment AI session authorization failed. No unapproved session content was imported.',
-			unavailable: 'Assessment permission refresh failed or consent changed. Capture stopped safely; evidence is preserved. Check Assessment Status before resuming.',
+			unavailable: 'Assessment recording paused. Captured evidence is saved locally.',
 			withdrawn: 'Assessment workflow consent withdrawn. Existing evidence is retained; withdrawal is not submission or deletion.' };
 		activeWorkflow = new AssessmentWorkflowConsent(recording, queue, context.secrets, new RailsWorkflowConsentClient(undefined,
 			(check, details) => {
@@ -924,14 +929,17 @@ export async function activate(context: vscode.ExtensionContext) {
 				output.appendLine(`${parts.join('. ')}. No response content was logged.`);
 			}),
 			() => (vscode.workspace.workspaceFolders ?? []).map(folder => createHash('sha256').update(folder.uri.toString()).digest('hex')),
-			async (notice, reviewCurrent) => {
-				const detail = formatAssessmentStartReview(vscode.workspace.workspaceFolders ?? [], notice, assessment.view.deadline);
-				const selected = await vscode.window.showWarningMessage('Review and start assessment', { modal: true, detail },
-					ASSESSMENT_START_APPROVAL, OPEN_ASSESSMENT_FOLDER);
+			async (notice, reviewCurrent, canIncludeAi) => {
+				const folders = vscode.workspace.workspaceFolders;
+				if (folders?.length !== 1) { throw new AssessmentStartBlocked('workspace_changed'); }
+				const detail = formatAssessmentStartReview(folders[0], notice, assessment.view.deadline);
+				const actions = canIncludeAi ? [ASSESSMENT_START_APPROVAL, WORKSPACE_ONLY_APPROVAL] : [ASSESSMENT_START_APPROVAL];
+				const selected = await vscode.window.showWarningMessage(assessment.view.deadline ? 'Review and resume recording' : 'Review and start assessment', { modal: true, detail },
+					...actions, OPEN_ASSESSMENT_FOLDER);
 				if (selected === OPEN_ASSESSMENT_FOLDER && reviewCurrent()) {
-					void vscode.commands.executeCommand('vscode.openFolder');
+					await openAssessmentFolder();
 				}
-				return selected === ASSESSMENT_START_APPROVAL;
+				return selected === WORKSPACE_ONLY_APPROVAL ? 'workspace_only' : selected === ASSESSMENT_START_APPROVAL;
 			},
 			async (auth, state) => processingConsent.acceptWorkflowReceipt({ auth, localSessionIds: assessment.associatedRecordingSessionIds,
 				currentRecording: state.request.local_recording_session_id,
@@ -939,9 +947,15 @@ export async function activate(context: vscode.ExtensionContext) {
 			code => {
 				output.appendLine(`Assessment authorization state transition: ${code}.`);
 				output.appendLine(messages[code]);
-				if (code !== 'source_ready' && code !== 'ready') { void vscode.window.showInformationMessage(messages[code]); }
+				if (code === 'unavailable') {
+					const action = 'Show Assessment Status';
+					void vscode.window.showWarningMessage(messages[code], action).then(selected => {
+						if (selected === action) { void vscode.commands.executeCommand('ai-developer-tracker.showAssessmentStatus'); }
+					});
+				} else if (code !== 'source_ready' && code !== 'ready') { void vscode.window.showInformationMessage(messages[code]); }
 			},
-			availableTrackedProviders, failure => {
+			availableTrackedProviders, (failure, id) => {
+				assessment.reportCaptureInterruption(id, failure.reason);
 				output.appendLine(`Assessment permission refresh failed: stage=${failure.stage}; reason=${failure.reason}; elapsed_ms=${failure.elapsedMs}. Capture stopped; evidence preserved. No automatic restart.`);
 			}, undefined, nativeIdeProviders);
 		activeNativeIde = new NativeIdeChatCapture(recording, writer, activeWorkflow, (provider, state) => {
@@ -1077,10 +1091,16 @@ export async function activate(context: vscode.ExtensionContext) {
 	await assessment.initialize();
 	if (disclosureConsent && queue) { context.subscriptions.push(new DisclosureCaptureMonitor(recording, assessment, disclosureConsent, queue, undefined, 5000, id => !!workflowLifecycle && assessment.isAssociatedSession(id))); }
 	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, {
+		trackerVersion: context.extension.packageJSON.version,
 		recordingId: () => recording.isRecording && recording.sessionId && assessment.isAssociatedSession(recording.sessionId) ? recording.sessionId : undefined,
 		capture: () => captureHealth.viewForSessions(assessment.associatedRecordingSessionIds),
-		canConnect: () => !!activeWorkflow,
-		onChange: assessmentStatusChanged.event
+		canConnect: () => !!activeWorkflow?.hasApprovedAiProviders(recording.sessionId),
+		onChange: assessmentStatusChanged.event,
+		renderStatus: view => {
+			assessmentStatus.text = formatAssessmentStatusBar(view);
+			assessmentStatus.tooltip = formatAssessmentStatus(view);
+			if (view.state === 'unpaired' && !view.archivedCount) { assessmentStatus.hide(); } else { assessmentStatus.show(); }
+		}
 	}, async () => {
 		const id = recording.sessionId;
 		if (recording.isRecording && id && assessment.isAssociatedSession(id) && captureHealth.view.readers.length && !interactionCounts.get(id)) {
@@ -1088,7 +1108,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	}, message => {
 		const id = recording.sessionId;
-		if (!id || !activeWorkflow || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
+		if (!id || !activeWorkflow?.hasApprovedAiProviders(id) || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
 		void vscode.window.showInformationMessage(`${message} AI chat capture is optional.`, CONNECT_AI_CHAT_ACTION).then(selected => {
 			if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id && assessment.isAssociatedSession(id)) {
 				void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND);
@@ -1100,7 +1120,14 @@ export async function activate(context: vscode.ExtensionContext) {
 		...registerProcessingCommands(assessment, processingConsent),
 		vscode.workspace.onDidChangeConfiguration(event => {
 			if (event.affectsConfiguration('ai-developer-tracker.assessment')) { void assessment.revokeUploadConsent();
-				void vscode.window.showWarningMessage('Assessment settings changed. Upload consent was revoked; reload before pairing or resuming with the new configuration.'); }
+				const reload = 'Reload Window';
+				const message = assessment.hasUnfinishedConnection
+					? 'Assessment settings changed and upload permission was revoked. Reload before resuming.'
+					: 'Assessment settings saved. Reload the editor, then run Set Up Assessment to continue.';
+				void vscode.window.showInformationMessage(message, reload).then(selected => {
+					if (selected === reload) { void vscode.commands.executeCommand('workbench.action.reloadWindow'); }
+				});
+			}
 		}));
 	const recordedEventSummaryOutput = vscode.window.createOutputChannel(RECORDED_EVENT_SUMMARY_TITLE);
 	context.subscriptions.push(

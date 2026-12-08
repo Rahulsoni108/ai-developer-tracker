@@ -1,8 +1,9 @@
 import { request, Agent } from 'node:https';
 
 export interface UploadHttpResponse { status: number; retryAfter?: string; contentType?: string; body: string }
-export interface UploadHttpRequest { endpoint: URL; token?: string; body: string; signal: AbortSignal; method?: 'POST' | 'DELETE' | 'GET' }
+export interface UploadHttpRequest { endpoint: URL; token?: string; body: string; signal: AbortSignal; method?: 'POST' | 'DELETE' | 'GET'; maxResponseBytes?: number }
 export interface UploadTransport { send(request: UploadHttpRequest): Promise<UploadHttpResponse> }
+export const MAX_HTTPS_RESPONSE_BYTES = 2 * 1024 * 1024;
 export class UploadTransportError extends Error {
 	constructor(readonly category: 'network' | 'configuration' | 'protocol') { super('HTTPS event request failed.'); }
 }
@@ -25,6 +26,10 @@ export class HttpsEventTransport implements UploadTransport {
 	send(input: UploadHttpRequest): Promise<UploadHttpResponse> {
 		const endpoint = validatedUploadEndpoint(input.endpoint.href);
 		if (input.token !== undefined && !/^[\x21-\x7e]{1,8192}$/.test(input.token)) { return Promise.reject(new UploadTransportError('configuration')); }
+		const maxResponseBytes = input.maxResponseBytes ?? 128 * 1024;
+		if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_HTTPS_RESPONSE_BYTES) {
+			return Promise.reject(new UploadTransportError('configuration'));
+		}
 		return new Promise((resolve, reject) => {
 			const req = request(endpoint, { method: input.method ?? 'POST', agent: this.agent, rejectUnauthorized: true, signal: input.signal,
 				maxHeaderSize: 16384, headers: { 'Content-Type': 'application/json', 'Accept': 'application/json',
@@ -32,7 +37,7 @@ export class HttpsEventTransport implements UploadTransport {
 				const chunks: Buffer[] = []; let bytes = 0;
 				response.on('data', (chunk: Buffer) => {
 					bytes += chunk.length;
-					if (bytes > 128 * 1024) { req.destroy(); reject(new UploadTransportError('protocol')); return; }
+					if (bytes > maxResponseBytes) { req.destroy(); reject(new UploadTransportError('protocol')); return; }
 					chunks.push(chunk);
 				});
 				response.on('end', () => resolve({ status: response.statusCode ?? 0, retryAfter: response.headers['retry-after'],
