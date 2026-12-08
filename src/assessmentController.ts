@@ -7,7 +7,7 @@ import type { AssessmentDeliveryLifecycle } from './assessmentEventDelivery';
 import type { AssessmentConsentLifecycle } from './assessmentEvidenceConsent';
 import { randomUUID } from 'node:crypto';
 import type { RecordingController } from './recording';
-import { AssessmentApiError, type AssessmentApiClient, type AssessmentAuthentication, type AssessmentFailure, type AssessmentServerStatus } from './assessmentApiClient';
+import { AssessmentApiError, type AssessmentApiClient, type AssessmentAuthentication, type AssessmentFailure, type AssessmentServerStatus, type AssessmentTaskBrief } from './assessmentApiClient';
 import { validConnection, validServerStatus, type AssessmentMetadata, type AssessmentState, type AssessmentStore } from './assessmentStorage';
 
 export interface AssessmentEvidenceStatus { totalEvents: number; pendingEvents: number; missingSessions: number }
@@ -132,6 +132,25 @@ export class AssessmentController {
 			&& !this.archiving && !this.recording.isRecording && !this.recording.isStarting;
 	}
 	get assessmentStartPending(): boolean { return this.starting; }
+	get canViewTaskBrief(): boolean {
+		const status = this.metadata?.serverStatus;
+		const id = this.recording.sessionId;
+		return !!(this.api.getTaskBrief && this.auth && this.metadata?.connection.mode === 'rails'
+			&& !this.disposed && !this.archiving && !this.submitting && !this.hasSubmissionIntent
+			&& this.phase === 'active' && id && this.isAssociatedSession(id)
+			&& status?.state === 'active' && this.remainingCaptureMs(status) > 0);
+	}
+	async viewTaskBrief(signal: AbortSignal): Promise<AssessmentTaskBrief> {
+		const metadata = this.metadata;
+		const generation = this.generation;
+		const recordingId = this.recording.sessionId;
+		if (signal.aborted || !this.canViewTaskBrief || !this.auth || !this.api.getTaskBrief) { throw new AssessmentApiError('session_ended'); }
+		// Independent read: a brief network failure must not interrupt recording or submission.
+		const brief = await this.api.getTaskBrief(this.auth, signal);
+		if (signal.aborted || !this.canViewTaskBrief || metadata !== this.metadata
+			|| generation !== this.generation || recordingId !== this.recording.sessionId) { throw new AssessmentApiError('cancelled'); }
+		return brief;
+	}
 	get pendingSubmissionRequestId(): string | undefined {
 		return this.hasSubmissionIntent && !this.archiving ? this.metadata?.submitRequestId : undefined;
 	}

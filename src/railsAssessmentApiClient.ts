@@ -4,17 +4,22 @@ import type { DisclosureState } from './assessmentDisclosure';
 import { validFinalizationRequest, receiptMatches } from './assessmentFinalization';
 import { createHash } from 'node:crypto';
 import { isUuid } from './eventSchema';
-import { AssessmentApiError, type AssessmentApiClient, type AssessmentAuthentication, type AssessmentConnection, type AssessmentServerStatus } from './assessmentApiClient';
+import { AssessmentApiError, type AssessmentApiClient, type AssessmentAuthentication, type AssessmentConnection, type AssessmentServerStatus, type AssessmentTaskBrief } from './assessmentApiClient';
 import { validConnection, validServerStatus } from './assessmentStorage';
 import { validOrigin } from './evidenceApproval';
 import { utcTime, validConsentState, type EvidenceConsentState } from './evidenceConsent';
 import { RailsEvidenceConsentClient, type EvidenceConsentApi } from './railsEvidenceConsentClient';
-import { HttpsEventTransport, UploadTransportError, type UploadTransport } from './httpsEventTransport';
+import { HttpsEventTransport, MAX_HTTPS_RESPONSE_BYTES, UploadTransportError, type UploadTransport } from './httpsEventTransport';
 import { exactObject, parseRailsControlResponse } from './railsControlResponse';
 import type { PreparedEventBatch } from './eventBatchManager';
 import type { AssessmentApprovalBinding } from './assessmentEventApproval';
 
 const BASE = '/api/v2/coding_session/extension';
+
+function validBriefText(value: unknown, limit: number): value is string {
+	return typeof value === 'string' && Buffer.byteLength(value) <= limit && !!value.trim()
+		&& !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
+}
 
 export function isRailsPairingCode(code: string): boolean {
 	return code.length <= 64 && /^[A-Za-z0-9-]+$/.test(code)
@@ -66,6 +71,24 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 		return status;
 	}
 	async getStatus(auth: AssessmentAuthentication, signal: AbortSignal) { return this.status(await this.send('/status', 'GET', undefined, auth, signal), auth.connection); }
+	async getTaskBrief(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AssessmentTaskBrief> {
+		// The existing 256 KiB README may expand when Rails JSON-escapes its content.
+		const data = await this.send('/task_brief', 'GET', undefined, auth, signal, MAX_HTTPS_RESPONSE_BYTES);
+		if (!exactObject(data, ['coding_session_id', 'version_number', 'title', 'specification', 'readme'])
+			|| data.coding_session_id !== auth.connection.codingSessionId || typeof data.version_number !== 'number'
+			|| !Number.isSafeInteger(data.version_number) || data.version_number < 1 || !validBriefText(data.title, 1024)
+			|| data.readme !== null && !validBriefText(data.readme, 256 * 1024)) { throw new AssessmentApiError('protocol'); }
+
+		const brief: AssessmentTaskBrief = { title: data.title, versionNumber: data.version_number };
+		if (data.specification !== null) {
+			if (data.readme !== null || !exactObject(data.specification, ['requirements', 'acceptance_criteria'])
+				|| !validBriefText(data.specification.requirements, 10_000) || !validBriefText(data.specification.acceptance_criteria, 5_000)) {
+				throw new AssessmentApiError('protocol');
+			}
+			brief.specification = { requirements: data.specification.requirements, acceptanceCriteria: data.specification.acceptance_criteria };
+		} else if (data.readme !== null) { brief.readme = data.readme; }
+		return brief;
+	}
 	async revokeCredential(auth: AssessmentAuthentication, signal: AbortSignal): Promise<void> {
 		const data = await this.send('/credential', 'DELETE', {}, auth, signal);
 		if (!exactObject(data, ['revoked']) || data.revoked !== true) { throw new AssessmentApiError('protocol'); }
@@ -126,17 +149,19 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 			|| Date.parse(status.serverTime) >= Date.parse(connection.credentialExpiresAt!)) { throw new AssessmentApiError('protocol'); }
 		return status;
 	}
-	private async send(path: string, method: 'POST' | 'GET' | 'DELETE', body: unknown, auth: AssessmentAuthentication | undefined, signal: AbortSignal): Promise<unknown> {
+	private async send(path: string, method: 'POST' | 'GET' | 'DELETE', body: unknown, auth: AssessmentAuthentication | undefined,
+		signal: AbortSignal, maxResponseBytes?: number): Promise<unknown> {
 		try {
 			if (auth) { this.checkAuth(auth); }
 			const response = await this.transport.send({ endpoint: new URL(BASE + path, this.origin), method, ...(auth ? { token: auth.credential } : {}),
-				body: body === undefined ? '' : JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) });
+				body: body === undefined ? '' : JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
+				...(maxResponseBytes === undefined ? {} : { maxResponseBytes }) });
 			if (response.status === 401 && path === '/pair') { throw new AssessmentApiError('rejected'); }
 			if ([401, 403].includes(response.status)) { throw new AssessmentApiError('authentication'); }
 			if (response.status !== 200) { throw new AssessmentApiError(response.status === 409 && path === '/finalize' ? 'evidence_pending' : response.status === 409 || response.status === 422 ? 'rejected'
 				: response.status >= 300 && response.status < 400 ? 'protocol' : 'unavailable'); }
 			if (!/^application\/json(?:\s*;|$)/i.test(response.contentType ?? '')) { throw new AssessmentApiError('protocol'); }
-			const envelope = parseRailsControlResponse(response.body);
+			const envelope = parseRailsControlResponse(response.body, maxResponseBytes);
 			if (!exactObject(envelope, ['data'])) { throw new AssessmentApiError('protocol'); } return envelope.data;
 		} catch (error) { throw error instanceof AssessmentApiError ? error : new AssessmentApiError(signal.aborted ? 'cancelled'
 			: error instanceof UploadTransportError && error.category !== 'network' ? 'protocol' : 'unavailable'); }

@@ -138,6 +138,14 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			}
 			if (!authenticated || revoked) { json(response, { error: 'Unauthorized.' }, 401); return; }
 			if (path === BASE + '/status') { assert.equal(request.method, 'GET'); assert.deepEqual(body, {}); control(status()); return; }
+			if (path === BASE + '/task_brief') {
+				assert.equal(request.method, 'GET'); assert.deepEqual(body, {});
+				assert.equal(request.headers.cookie, undefined);
+				if (status().state !== 'active') { json(response, { error: 'Unauthorized.' }, 401); return; }
+				control({ coding_session_id: currentSessionId, version_number: currentSessionId === '42' ? 2 : 3, title: 'Assigned assessment',
+					specification: { requirements: `Attempt ${currentSessionId} instructions`, acceptance_criteria: 'Check the retry behavior' }, readme: null });
+				return;
+			}
 			if (path === BASE + '/finalize') {
 				assert.equal(request.method, 'POST');
 				if (!validFinalizationRequest(body)) { json(response, { error: 'Invalid finalization.' }, 422); return; }
@@ -966,6 +974,60 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 			{ status: 200, contentType: 'text/plain', body: '{}' }, { status: 200, contentType: 'application/json', body: '{"data":{},"data":{}}' }]) {
 			const client = new RailsAssessmentApiClient(origin, { send: async () => response });
 			await assert.rejects(client.getStatus(auth, AbortSignal.timeout(1000)), (error: unknown) => error instanceof AssessmentApiError && error.code === 'protocol');
+		}
+	});
+
+	test('reads the task brief without changing assessment status, and supports the full starter README size', async () => {
+		await pairStart();
+		const signal = AbortSignal.timeout(5000);
+		const snapshot = structuredClone(metadata());
+		assert.equal(controller.canViewTaskBrief, true);
+		assert.deepEqual(await controller.viewTaskBrief(signal), {
+			title: 'Assigned assessment', versionNumber: 2,
+			specification: { requirements: 'Attempt 42 instructions', acceptanceCriteria: 'Check the retry behavior' }
+		});
+		assert.deepEqual(requests.find(request => request.path === BASE + '/task_brief'),
+			{ path: BASE + '/task_brief', method: 'GET', body: {}, authenticated: true });
+
+		const readme = 'x'.repeat(256 * 1024);
+		controlMutation = (path, data) => path === BASE + '/task_brief' ? { ...(data as object), specification: null, readme } : data;
+		assert.equal((await controller.viewTaskBrief(signal)).readme, readme);
+		controlMutation = (path, data) => path === BASE + '/task_brief' ? { ...(data as object), coding_session_id: '43' } : data;
+		await assert.rejects(controller.viewTaskBrief(signal), (error: unknown) => error instanceof AssessmentApiError && error.code === 'protocol');
+		assert.equal(recording.isRecording, true);
+		assert.deepEqual(metadata(), snapshot);
+	});
+
+	test('drops a delayed task brief from the previous assessment after a second one starts', async () => {
+		await pairStart();
+		const original = api.getTaskBrief.bind(api);
+		let markFetched!: () => void;
+		let release!: () => void;
+		const fetched = new Promise<void>(resolve => { markFetched = resolve; });
+		const hold = new Promise<void>(resolve => { release = resolve; });
+		api.getTaskBrief = async (...args) => {
+			const brief = await original(...args);
+			markFetched();
+			await hold;
+			return brief;
+		};
+		const stale = assert.rejects(controller.viewTaskBrief(AbortSignal.timeout(5000)),
+			(error: unknown) => error instanceof AssessmentApiError && error.code === 'cancelled');
+		try {
+			await fetched;
+			await controller.archive(async () => true);
+			assert.equal(controller.canViewTaskBrief, false);
+			currentSessionId = '43'; currentToken = 'adt_ext_' + 'b'.repeat(43); currentPairCode = 'RSTU-VWXY-Z234-5678';
+			codeUsed = false; startedAt = undefined; deadline = undefined; serverBindings = []; starts.clear(); receipts.clear();
+			api.getTaskBrief = original;
+			await controller.pair(currentPairCode);
+			await controller.start();
+			const next = await controller.viewTaskBrief(AbortSignal.timeout(5000));
+			assert.equal(next.specification?.requirements, 'Attempt 43 instructions');
+			assert.equal(next.versionNumber, 3);
+		} finally {
+			release();
+			await stale;
 		}
 	});
 

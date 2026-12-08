@@ -10,7 +10,7 @@ import { assessmentSupportDetails, copyAssessmentSupportPreview, type Assessment
 
 export const assessmentStatusActions = {
 	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
-	submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
+	taskBrief: 'View Task Brief', submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
 } as const;
 export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
 type StatusDetail = { label: string; detail?: string };
@@ -21,6 +21,7 @@ interface CurrentAssessment {
 	canConnect: boolean;
 	hasConnection: boolean;
 	canReconnect?: boolean;
+	canViewTaskBrief?: boolean;
 }
 
 const readerLabels: Record<AiCaptureHealthView['readers'][number]['state'], string> = {
@@ -57,10 +58,14 @@ function deadlineStatus(view: AssessmentView): StatusDetail {
 	return { label: deadline, detail: view.mode === 'mock' ? 'Simulated deadline.' : 'From the last verified server status.' };
 }
 
-function statusActions({ view, recordingId, canConnect, hasConnection, canReconnect }: CurrentAssessment, awaitingSubmission: boolean, canRetry: boolean): AssessmentStatusAction[] {
+function statusActions({ view, recordingId, canConnect, hasConnection, canReconnect, canViewTaskBrief }: CurrentAssessment, awaitingSubmission: boolean, canRetry: boolean): AssessmentStatusAction[] {
 	if (view.archiving || view.submissionInProgress || view.state === 'starting' || view.state === 'submitted') { return []; }
 	if (awaitingSubmission) { return canRetry ? ['retry'] : []; }
-	if (recordingId) { return canConnect && view.mode === 'rails' ? ['connect', 'submit'] : ['submit']; }
+	if (recordingId) {
+		const actions: AssessmentStatusAction[] = canConnect && view.mode === 'rails' ? ['connect'] : [];
+		if (canViewTaskBrief) { actions.push('taskBrief'); }
+		return [...actions, 'submit'];
+	}
 	if (canReconnect) { return ['reconnect']; }
 	if (view.captureRecovery === 'resume') { return ['resume', 'submitEvidence']; }
 	if (view.captureRecovery === 'submit') { return ['submitEvidence']; }
@@ -196,8 +201,8 @@ function statusHtml(): string {
 	button:hover { background: var(--vscode-button-hoverBackground); }
 	button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
 	button:disabled { opacity: 0.6; cursor: default; }
-	#submit { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
-	#submit:hover { background: var(--vscode-button-secondaryHoverBackground); }
+	#submit, #taskBrief { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+	#submit:hover, #taskBrief:hover { background: var(--vscode-button-secondaryHoverBackground); }
 	#resume:not([hidden]) ~ #submitEvidence { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 	#resume:not([hidden]) ~ #submitEvidence:hover { background: var(--vscode-button-secondaryHoverBackground); }
 	#support { margin-top: 1rem; border: 1px solid var(--vscode-panel-border); padding: 0.75rem; }

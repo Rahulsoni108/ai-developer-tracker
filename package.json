@@ -208,6 +208,10 @@
         "title": "AI Developer Tracker: Show Assessment Status"
       },
       {
+        "command": "ai-developer-tracker.viewTaskBrief",
+        "title": "AI Developer Tracker: View Task Brief"
+      },
+      {
         "command": "ai-developer-tracker.configureAssessmentDisclosure",
         "title": "AI Developer Tracker: Configure Assessment Disclosure Consent"
       },

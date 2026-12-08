@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict';
 import type { AssessmentView } from '../assessmentController';
 import { canRefreshAssessmentOverview, describeAssessmentOverview } from '../assessmentStatusView';
 import { formatAssessmentStatusBar } from '../assessmentSubmissionProgress';
+import { taskBriefHtml } from '../assessmentTaskBriefView';
 
 suite('Unified assessment status', () => {
 	const deadline = '2030-01-01T10:30:00.000Z';
@@ -18,6 +19,17 @@ suite('Unified assessment status', () => {
 		assert.equal(overview.submission.label, 'Not started');
 		assert.deepEqual(overview.actions, ['connect', 'submit']);
 		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canConnect: false }).actions, ['submit']);
+	});
+
+	test('offers the task brief only when the active recording has access and renders instructions as plain text', () => {
+		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canViewTaskBrief: true }).actions,
+			['connect', 'taskBrief', 'submit']);
+		assert.ok(!describeAssessmentOverview({ ...current, view: pending, canViewTaskBrief: true }).actions.includes('taskBrief'));
+		const starter = taskBriefHtml({ title: 'Task <details>', versionNumber: 3, readme: '# Example\n<details>Text & examples</details>' });
+		assert.match(starter, /Assigned version 3/);
+		assert.match(starter, /&lt;details&gt;Text &amp; examples&lt;\/details&gt;/);
+		assert.doesNotMatch(starter, /<details>|<script|<a\s/);
+		assert.match(taskBriefHtml({ title: 'Legacy task', versionNumber: 4 }), /Task instructions are unavailable for this version/);
 	});
 
 	test('shows a countdown and a five-minute cue only during the assessment window', () => {
