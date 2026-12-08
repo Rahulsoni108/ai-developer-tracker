@@ -11,9 +11,10 @@ import { AssessmentApiError, type AssessmentApiClient, type AssessmentAuthentica
 import { validConnection, validServerStatus, type AssessmentMetadata, type AssessmentState, type AssessmentStore } from './assessmentStorage';
 
 export interface AssessmentEvidenceStatus { totalEvents: number; pendingEvents: number; missingSessions: number }
+export const ASSESSMENT_SUBMISSION_STEPS = ['stop_capture', 'save_intent', 'disable_delivery', 'flush_capture', 'authentication', 'server_status', 'close_windows', 'freeze_manifest',
+	'upload_consent', 'enable_delivery', 'drain_uploads', 'reconcile_evidence', 'finalize', 'validate_receipt', 'save_receipt'] as const;
 export interface AssessmentSubmissionDiagnostic {
-	step: 'stop_capture' | 'save_intent' | 'disable_delivery' | 'flush_capture' | 'authentication' | 'server_status' | 'close_windows' | 'freeze_manifest'
-		| 'upload_consent' | 'enable_delivery' | 'drain_uploads' | 'reconcile_evidence' | 'finalize' | 'validate_receipt' | 'save_receipt';
+	step: (typeof ASSESSMENT_SUBMISSION_STEPS)[number];
 	status: 'running' | 'failed' | 'pending' | 'submitted';
 	reason?: AssessmentFailure;
 }

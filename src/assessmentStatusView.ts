@@ -6,6 +6,7 @@ import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { describeAssessmentStart } from './assessmentStartDiagnostics';
 import { describeArchivedSubmission, describeSubmission } from './assessmentSubmissionProgress';
 import { describeAssessmentDeadline } from './assessmentDeadline';
+import { assessmentSupportDetails, copyAssessmentSupportPreview, type AssessmentSupportEnvironment } from './assessmentSupportDetails';
 
 export const assessmentStatusActions = {
 	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
@@ -123,14 +124,16 @@ export function canRefreshAssessmentOverview({ view, recordingId, hasConnection 
 }
 
 export function createAssessmentStatusPanel(getCurrent: () => CurrentAssessment, refresh: () => Promise<void>,
-	runAction: (action: AssessmentStatusAction) => Promise<void>) {
+	runAction: (action: AssessmentStatusAction) => Promise<void>, supportEnvironment: AssessmentSupportEnvironment) {
 	let panel: vscode.WebviewPanel | undefined;
 	let ready = false;
 	let refreshing = false;
 	let running = false;
 	function update(): void {
 		if (panel && ready && panel.visible) {
-			void panel.webview.postMessage({ ...describeAssessmentOverview(getCurrent()), refreshing, running }).then(undefined, () => {});
+			const current = getCurrent();
+			void panel.webview.postMessage({ ...describeAssessmentOverview(current),
+				supportPreview: assessmentSupportDetails(current.view, supportEnvironment), refreshing, running }).then(undefined, () => {});
 		}
 	}
 	async function show(): Promise<void> {
@@ -143,6 +146,13 @@ export function createAssessmentStatusPanel(getCurrent: () => CurrentAssessment,
 			opened.onDidChangeViewState(() => update());
 			opened.webview.onDidReceiveMessage(async (message: unknown) => {
 				if (message === 'ready') { ready = true; update(); return; }
+				if (message && typeof message === 'object' && 'action' in message && message.action === 'copySupportDetails' && 'preview' in message) {
+					if (opened !== panel || !opened.visible) { return; }
+					const current = assessmentSupportDetails(getCurrent().view, supportEnvironment);
+					const supportFeedback = await copyAssessmentSupportPreview(message.preview, current, text => vscode.env.clipboard.writeText(text));
+					void opened.webview.postMessage({ supportFeedback }).then(undefined, () => {});
+					return;
+				}
 				if (refreshing || running || typeof message !== 'string') { return; }
 				const action = describeAssessmentOverview(getCurrent()).actions.find(value => value === message);
 				if (!action) { return; }
@@ -190,6 +200,10 @@ function statusHtml(): string {
 	#submit:hover { background: var(--vscode-button-secondaryHoverBackground); }
 	#resume:not([hidden]) ~ #submitEvidence { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 	#resume:not([hidden]) ~ #submitEvidence:hover { background: var(--vscode-button-secondaryHoverBackground); }
+	#support { margin-top: 1rem; border: 1px solid var(--vscode-panel-border); padding: 0.75rem; }
+	#support summary { cursor: pointer; font-weight: bold; }
+	#support-preview { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--vscode-editor-font-family); }
+	#support-feedback { min-height: 1em; }
 	@media (max-width: 380px) { dl > div { grid-template-columns: 1fr; gap: 0.35rem; } }
 </style>
 </head>
@@ -201,19 +215,37 @@ function statusHtml(): string {
 </dl>
 <div id="actions">${Object.entries(assessmentStatusActions).map(([id, label]) => `<button type="button" id="${id}" hidden>${label}</button>`).join('')}</div>
 <p id="submit-shortcut" class="detail" hidden>Default submit shortcut <kbd>${process.platform === 'darwin' ? '⌘K' : 'Ctrl+K'}</kbd>, then <kbd>${process.platform === 'darwin' ? '⌘⇧S' : 'Ctrl+Shift+S'}</kbd>.</p>
+<details id="support" hidden>
+	<summary>Review support details</summary>
+	<p class="detail">Review this summary before sharing it with your assessment organizer.</p>
+	<pre id="support-preview"></pre>
+	<button type="button" id="copy-support">Copy Support Details</button>
+	<p id="support-feedback" role="status" class="detail"></p>
+</details>
 <p id="refreshing" role="status">Loading assessment status…</p>
 </main>
 <script nonce="${nonce}">
 	const channel = acquireVsCodeApi();
 	const fields = ${JSON.stringify(Object.keys(fields))};
 	const actions = ${JSON.stringify(Object.keys(assessmentStatusActions))};
+	const support = document.getElementById('support');
+	const supportPreview = document.getElementById('support-preview');
+	const supportFeedback = document.getElementById('support-feedback');
+	const copySupport = document.getElementById('copy-support');
 	function setText(id, value) {
 		const element = document.getElementById(id);
 		if (element.textContent !== value) element.textContent = value;
 		element.hidden = !value;
 	}
 	for (const id of actions) document.getElementById(id).addEventListener('click', () => channel.postMessage(id));
+	copySupport.addEventListener('click', () => {
+		if (!support.hidden && support.open) channel.postMessage({ action: 'copySupportDetails', preview: supportPreview.textContent });
+	});
 	window.addEventListener('message', ({ data }) => {
+		if (typeof data.supportFeedback === 'string') {
+			supportFeedback.textContent = data.supportFeedback;
+			return;
+		}
 		for (const id of fields) {
 			const field = data[id];
 			document.getElementById(id + '-row').hidden = !field;
@@ -222,6 +254,14 @@ function statusHtml(): string {
 		}
 		setText('notice', data.notice);
 		setText('refreshing', data.refreshing ? 'Checking server status…' : '');
+		const preview = data.supportPreview || '';
+		if (supportPreview.textContent !== preview) {
+			supportPreview.textContent = preview;
+			supportFeedback.textContent = '';
+		}
+		support.hidden = !preview;
+		if (support.hidden) support.open = false;
+		copySupport.disabled = data.refreshing || data.running;
 		document.getElementById('submit-shortcut').hidden = !data.actions.includes('submit');
 		for (const id of actions) {
 			const button = document.getElementById(id);

@@ -1091,6 +1091,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	await assessment.initialize();
 	if (disclosureConsent && queue) { context.subscriptions.push(new DisclosureCaptureMonitor(recording, assessment, disclosureConsent, queue, undefined, 5000, id => !!workflowLifecycle && assessment.isAssociatedSession(id))); }
 	context.subscriptions.push(assessmentStatus, ...registerAssessmentCommands(assessment, mockAssessments, {
+		trackerVersion: context.extension.packageJSON.version,
 		recordingId: () => recording.isRecording && recording.sessionId && assessment.isAssociatedSession(recording.sessionId) ? recording.sessionId : undefined,
 		capture: () => captureHealth.viewForSessions(assessment.associatedRecordingSessionIds),
 		canConnect: () => !!activeWorkflow?.hasApprovedAiProviders(recording.sessionId),

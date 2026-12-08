@@ -5,11 +5,12 @@ import type { WorkspaceFolder } from 'vscode';
 import type { FileTracker } from './fileTracker';
 
 /** Fixed codes only. No IDs, tokens, folder names, paths, responses or evidence. */
-export type AssessmentStartStep = 'workflow_preflight' | 'requested' | 'manual_recording_active' | 'recording_start_pending' | 'credential_check' | 'server_status' | 'recording_consent'
-	| 'recording_consent_declined' | 'request_cancelled' | 'maintenance_active' | 'storage_unavailable' | 'workspace_required'
-	| 'workspace_storage_overlap' | 'workspace_approval' | 'workspace_approved' | 'workspace_changed' | 'workspace_unavailable' | 'workspace_selection_required'
-	| 'workspace_not_approved' | 'local_storage' | 'diff_baseline' | 'assessment_authorization' | 'upload_consent'
-	| 'binding_write' | 'rails_start' | 'binding_validation' | 'evidence_consent' | 'recording_activation' | 'assessment_active';
+export const ASSESSMENT_START_STEPS = ['workflow_preflight', 'requested', 'manual_recording_active', 'recording_start_pending', 'credential_check', 'server_status', 'recording_consent',
+	'recording_consent_declined', 'request_cancelled', 'maintenance_active', 'storage_unavailable', 'workspace_required',
+	'workspace_storage_overlap', 'workspace_approval', 'workspace_approved', 'workspace_changed', 'workspace_unavailable', 'workspace_selection_required',
+	'workspace_not_approved', 'local_storage', 'diff_baseline', 'assessment_authorization', 'upload_consent',
+	'binding_write', 'rails_start', 'binding_validation', 'evidence_consent', 'recording_activation', 'assessment_active'] as const;
+export type AssessmentStartStep = (typeof ASSESSMENT_START_STEPS)[number];
 export interface AssessmentStartDiagnostic { step: AssessmentStartStep; status: 'running' | 'failed' | 'active'; reason?: AssessmentFailure }
 export class AssessmentStartBlocked extends AssessmentApiError {
 	constructor(readonly step: AssessmentStartStep, reason: AssessmentFailure = 'consent_required') { super(reason); }

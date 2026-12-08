@@ -160,10 +160,17 @@ interface AssessmentStatusSources {
 	canConnect(): boolean;
 	onChange: vscode.Event<void>;
 	renderStatus(view: AssessmentView): void;
+	trackerVersion: unknown;
 }
 
 export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean, sources: AssessmentStatusSources,
 	beforeSubmit: () => Promise<void> = async () => {}, offerAiChat?: (message: string) => void): vscode.Disposable[] {
+	const showStatus = 'Show Assessment Status';
+	const warnWithStatus = (message: string) => {
+		void vscode.window.showWarningMessage(message, showStatus).then(selected => {
+			if (selected === showStatus) { void vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
+		});
+	};
 	const setup = createAssessmentSetupCommands(controller, mockEnabled, {
 		readCode: options => vscode.window.showInputBox(options),
 		prepareWorkspace: async () => {
@@ -183,18 +190,18 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 			try {
 				await vscode.workspace.getConfiguration('ai-developer-tracker.assessment').update('apiOrigin', address, vscode.ConfigurationTarget.Global);
 			} catch {
-				void vscode.window.showWarningMessage('Could not save the assessment server. Check your User settings and try again.');
+				warnWithStatus('Could not save the assessment server. Check your User settings and try again.');
 			}
 		},
 		confirmMock: async () => (await vscode.window.showWarningMessage('Pair a local mock assessment?', { modal: true,
 			detail: 'This is a development simulation, not a real interview. No Rails service or event uploader is connected. Do not enter a real invitation or pairing code. Restarting VS Code loses the mock server; recovery fails closed. Use DEMO-ASSESSMENT as the dummy pairing code.' }, 'Use Local Mock')) === 'Use Local Mock',
 		info: message => { void vscode.window.showInformationMessage(message); },
 		offerAiChat,
-		warn: message => { void vscode.window.showWarningMessage(message); },
+		warn: warnWithStatus,
 		recoverStart: async ({ message, action }) => {
-			const selected = await vscode.window.showWarningMessage(message, action);
+			const selected = await vscode.window.showWarningMessage(message, ...new Set([action, showStatus]));
 			if (selected === OPEN_ASSESSMENT_FOLDER) { await openAssessmentFolder(); }
-			if (selected === 'Show Assessment Status') { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
+			if (selected === showStatus) { await vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
 			return selected === 'Retry Connection';
 		}
 	});
@@ -227,7 +234,7 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
 		if (action === 'retry') { await submit(false); return; }
 		await confirmSubmission(action);
-	});
+	}, { appName: vscode.env.appName, trackerVersion: sources.trackerVersion });
 	let lastDeadlineLabel: string | undefined;
 	let lastClockCheck: number | undefined;
 	let checkingClock = false;
