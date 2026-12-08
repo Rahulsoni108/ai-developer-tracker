@@ -7,12 +7,14 @@ import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmen
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 import { validOrigin } from './evidenceApproval';
 import { openAssessmentFolder } from './assessmentWorkspacePicker';
+import { describeAssessmentDeadline } from './assessmentDeadline';
 
 export const ARCHIVE_ASSESSMENT_COMMAND = 'ai-developer-tracker.archiveAssessmentConnection';
 export const SET_UP_ASSESSMENT_COMMAND = 'ai-developer-tracker.setUpAssessment';
 export const PAIR_ASSESSMENT_COMMAND = 'ai-developer-tracker.pairAssessment';
 export const START_ASSESSMENT_COMMAND = 'ai-developer-tracker.startAssessment';
 export const SUBMIT_ASSESSMENT_COMMAND = 'ai-developer-tracker.stopAndSubmitAssessment';
+export const CONFIRM_ASSESSMENT_SUBMISSION_COMMAND = 'ai-developer-tracker.confirmAssessmentSubmission';
 export const ENABLE_ASSESSMENT_UPLOADS_COMMAND = 'ai-developer-tracker.enableAssessmentUploads';
 export const REVOKE_ASSESSMENT_CREDENTIAL_COMMAND = 'ai-developer-tracker.revokeAssessmentCredential';
 export const ASSESSMENT_STATUS_COMMAND = 'ai-developer-tracker.showAssessmentStatus';
@@ -157,6 +159,7 @@ interface AssessmentStatusSources {
 	capture(): AiCaptureHealthView | undefined;
 	canConnect(): boolean;
 	onChange: vscode.Event<void>;
+	renderStatus(view: AssessmentView): void;
 }
 
 export function registerAssessmentCommands(controller: AssessmentController, mockEnabled: boolean, sources: AssessmentStatusSources,
@@ -204,21 +207,69 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 	});
 	const currentStatus = () => ({ view: controller.view, recordingId: sources.recordingId(), capture: sources.capture(),
 		canConnect: sources.canConnect(), hasConnection: controller.hasUnfinishedConnection, canReconnect: controller.canReconnect });
+	let confirmingSubmission = false;
+	const confirmSubmission = async (action: 'submit' | 'submitEvidence', showResult = false) => {
+		if (confirmingSubmission || !describeAssessmentOverview(currentStatus()).actions.includes(action)) { return; }
+		const id = controller.associatedRecordingSessionIds.at(-1);
+		const label = assessmentStatusActions[action];
+		confirmingSubmission = true;
+		try {
+			const confirmed = await vscode.window.showWarningMessage(action === 'submit' ? 'Stop recording and submit this assessment?' : 'Submit evidence for this assessment?', {
+				modal: true, detail: 'This ends capture for the assessment and starts submission of approved evidence.'
+			}, label) === label;
+			if (confirmed && id && id === controller.associatedRecordingSessionIds.at(-1) && describeAssessmentOverview(currentStatus()).actions.includes(action)) {
+				await submit(showResult);
+			}
+		} finally { confirmingSubmission = false; }
+	};
 	const statusPanel = createAssessmentStatusPanel(currentStatus, () => controller.showStatus(), async action => {
 		if (action === 'setup' || action === 'pairNew' || action === 'reconnect' || action === 'resume') { await setup.setup(); return; }
 		if (action === 'connect') { await vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); return; }
 		if (action === 'retry') { await submit(false); return; }
-		const id = controller.associatedRecordingSessionIds.at(-1);
-		const label = assessmentStatusActions[action];
-		const confirmed = await vscode.window.showWarningMessage(action === 'submit' ? 'Stop recording and submit this assessment?' : 'Submit evidence for this assessment?', {
-			modal: true, detail: 'This ends capture for the assessment and starts submission of approved evidence.'
-		}, label) === label;
-		if (confirmed && id && id === controller.associatedRecordingSessionIds.at(-1) && describeAssessmentOverview(currentStatus()).actions.includes(action)) {
-			await submit(false);
-		}
+		await confirmSubmission(action);
 	});
+	let lastDeadlineLabel: string | undefined;
+	let lastClockCheck: number | undefined;
+	let checkingClock = false;
+	let canSubmitWithShortcut: boolean | undefined;
+	let remindedAssessment: string | undefined;
+	const updateDeadline = (view: AssessmentView, viewChanged = false) => {
+		const deadline = describeAssessmentDeadline(view);
+		if (viewChanged || deadline?.label !== lastDeadlineLabel) {
+			lastDeadlineLabel = deadline?.label;
+			sources.renderStatus(view);
+			statusPanel.update();
+		}
+		const recording = view.state === 'active' && !!sources.recordingId();
+		const canSubmit = recording && !view.archiving && !view.submissionRequested && !view.submissionInProgress;
+		if (canSubmitWithShortcut !== canSubmit) {
+			canSubmitWithShortcut = canSubmit;
+			void vscode.commands.executeCommand('setContext', 'aiDeveloperTracker.assessmentCanSubmit', canSubmit);
+		}
+		if (!deadline?.needsServerTime) { lastClockCheck = undefined; }
+		else if (!checkingClock && (lastClockCheck === undefined || performance.now() - lastClockCheck >= 15_000)) {
+			lastClockCheck = performance.now(); checkingClock = true;
+			void controller.checkDeadlineClock().catch(() => {}).finally(() => { checkingClock = false; });
+		}
+		if (canSubmit && deadline?.nearDeadline && vscode.window.state.focused) {
+			const assessmentId = controller.associatedRecordingSessionIds[0];
+			if (assessmentId && remindedAssessment !== assessmentId) {
+				remindedAssessment = assessmentId;
+				const action = 'Show Assessment Status';
+				const subject = view.mode === 'mock' ? 'Your mock assessment' : 'Your assessment';
+				void vscode.window.showInformationMessage(`${subject} has about 5 minutes or less remaining. Save your work and prepare to submit.`, action).then(selected => {
+					if (selected === action) { void vscode.commands.executeCommand(ASSESSMENT_STATUS_COMMAND); }
+				});
+			}
+		}
+	};
+	updateDeadline(controller.view, true);
+	const deadlineTick = setInterval(() => updateDeadline(controller.view), 1000);
+	deadlineTick.unref?.();
 	return [
-		statusPanel, controller.observeView(statusPanel.update), sources.onChange(statusPanel.update),
+		statusPanel, controller.observeView(view => updateDeadline(view, true)), sources.onChange(statusPanel.update),
+		{ dispose: () => clearInterval(deadlineTick) },
+		vscode.window.onDidChangeWindowState(state => { if (state.focused) { updateDeadline(controller.view); } }),
 		vscode.commands.registerCommand(ARCHIVE_ASSESSMENT_COMMAND, async () => {
 			let accepted = false;
 			await controller.archive(async summary => { accepted = (await vscode.window.showWarningMessage('Archive this assessment connection?', { modal: true,
@@ -235,6 +286,7 @@ export function registerAssessmentCommands(controller: AssessmentController, moc
 		}),
 		vscode.commands.registerCommand(START_ASSESSMENT_COMMAND, setup.start),
 		vscode.commands.registerCommand(SUBMIT_ASSESSMENT_COMMAND, () => submit()),
+		vscode.commands.registerCommand(CONFIRM_ASSESSMENT_SUBMISSION_COMMAND, () => confirmSubmission('submit', true)),
 		vscode.commands.registerCommand(ASSESSMENT_STATUS_COMMAND, async () => {
 			await statusPanel.show(); return controller.view;
 		})

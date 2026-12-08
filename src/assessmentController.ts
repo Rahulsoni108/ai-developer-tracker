@@ -32,6 +32,8 @@ export interface AssessmentView {
 	serverState?: AssessmentServerStatus['state'];
 	/** Display only; measured at the last server response, never from the host's wall clock. */
 	remainingMsAtLastCheck?: number; pendingEvents?: number;
+	/** A live estimate from a verified server status in this process. */
+	remainingMsEstimate?: number;
 	uploadConsent: boolean; uploadStatus?: string;
 	lastStart?: AssessmentStartDiagnostic; archiving?: boolean; archivedCount?: number; archivedUnconfirmedCount?: number;
 	lastVerifiedSubmissionAt?: string;
@@ -41,6 +43,10 @@ export interface AssessmentView {
 	submissionRequested?: boolean;
 	captureRecovery?: 'resume' | 'submit' | 'blocked';
 }
+
+type AssessmentClockReading = { monotonic: bigint; wall: number };
+const readAssessmentClock = (): AssessmentClockReading => ({ monotonic: process.hrtime.bigint(), wall: Date.now() });
+const clockDriftToleranceMs = 5000;
 
 /** Assessment workflow only. RecordingController remains the sole recording-state owner. */
 export class AssessmentController {
@@ -61,8 +67,8 @@ export class AssessmentController {
 	private starting = false;
 	private submitting = false;
 	private captureDeadlineTimer?: ReturnType<typeof setTimeout>;
-	private statusReceivedAt = process.hrtime.bigint();
-	private readonly responseRequestedAt = new WeakMap<object, bigint>();
+	private statusReceivedAt?: AssessmentClockReading;
+	private readonly responseRequestedAt = new WeakMap<object, AssessmentClockReading>();
 	private archiving = false;
 	private archiveWork?: Promise<void>;
 	private archiveIndex: AssessmentArchiveIndex = { archives: [] };
@@ -77,7 +83,8 @@ export class AssessmentController {
 		private readonly onChange: (view: AssessmentView) => void = () => {}, private readonly requestTimeoutMs = 10000,
 		private readonly evidenceConsents?: AssessmentConsentLifecycle, private readonly delivery?: AssessmentDeliveryLifecycle,
 		private readonly onStartDiagnostic: (value: AssessmentStartDiagnostic) => void = () => {}, private readonly workflow?: AssessmentWorkflowLifecycle,
-		private readonly onSubmissionDiagnostic: (value: AssessmentSubmissionDiagnostic) => void = () => {}) {
+		private readonly onSubmissionDiagnostic: (value: AssessmentSubmissionDiagnostic) => void = () => {},
+		private readonly readClock = readAssessmentClock) {
 		this.lifecycle = recording.addLifecycleListener({
 			preparation: 'assessment_authorization',
 			prepare: async (id, current) => {
@@ -101,7 +108,7 @@ export class AssessmentController {
 				await this.save('starting');
 				if (this.evidenceConsents && !(this.workflow && this.api.mode === 'rails')) { this.startStep('evidence_consent'); await this.call(signal => this.evidenceConsents!.approve(this.auth!, id, status, signal)); }
 				if (!current() || this.disposed || generation !== this.generation) { throw new AssessmentApiError('cancelled'); }
-				if (Date.parse(status.deadline!) - Date.parse(status.serverTime) <= Number(process.hrtime.bigint() - this.statusReceivedAt) / 1000000) { throw new AssessmentApiError('session_ended'); }
+				if (this.remainingCaptureMs(status) <= 0) { throw new AssessmentApiError('session_ended'); }
 			},
 			started: () => { this.scheduleCaptureDeadline(); }, cancelled: id => {
 				if (!this.archiving && this.evidenceConsents && this.auth && this.isAssociatedSession(id)) { this.closeStoppedConsent(id); }
@@ -149,6 +156,7 @@ export class AssessmentController {
 		const status = this.metadata?.serverStatus;
 		const mode = this.metadata?.connection.mode ?? (this.api.mode === 'unavailable' ? undefined : this.api.mode);
 		const { archives, lastVerifiedSubmissionAt } = this.archiveIndex;
+		const remainingMsEstimate = this.estimateRemainingTime(status);
 		return { state: this.phase, ...(this.lastStart ? { lastStart: { ...this.lastStart } } : {}), ...(this.archiving ? { archiving: true } : {}),
 			...(this.lastSubmission ? { lastSubmission: { ...this.lastSubmission } } : {}), ...(this.submitting ? { submissionInProgress: true } : {}),
 			...(this.hasSubmissionIntent ? { submissionRequested: true } : {}), captureRecovery: this.captureRecovery,
@@ -157,6 +165,7 @@ export class AssessmentController {
 			...(mode ? { mode } : {}), ...(this.reason ? { reason: this.reason } : {}),
 			...(status ? { serverTime: status.serverTime, serverState: status.state, ...(status.deadline ? { deadline: status.deadline,
 				remainingMsAtLastCheck: Math.max(0, Date.parse(status.deadline) - Date.parse(status.serverTime)) } : {}) } : {}),
+			...(remainingMsEstimate !== undefined ? { remainingMsEstimate } : {}),
 			...(this.pendingEvents !== undefined ? { pendingEvents: this.pendingEvents } : {}), uploadConsent: this.consent, ...(this.delivery?.status ? { uploadStatus: this.delivery.status } : {}) };
 	}
 	isAssociatedSession(id: string): boolean { return this.metadata?.localRecordingSessionIds.includes(id) ?? false; }
@@ -228,7 +237,7 @@ export class AssessmentController {
 				localRecordingSessionIds: [], serverStatus: result.status, submitRequestId: previous?.submitRequestId ?? randomUUID() };
 			await this.store.save(metadata);
 			this.lastStart = undefined; this.lastSubmission = undefined;
-			this.metadata = metadata; this.reconnectCandidate = undefined; this.captureInterruption = undefined;
+			this.metadata = metadata; this.statusReceivedAt = undefined; this.reconnectCandidate = undefined; this.captureInterruption = undefined;
 			this.auth = { connection: result.connection, credential: result.credential }; this.initialized = true; this.set('paired');
 		});
 	}
@@ -530,6 +539,21 @@ export class AssessmentController {
 	}
 	private async refresh(): Promise<void> {
 		const status = await this.call(signal => this.api.getStatus(this.auth!, signal));
+		await this.reconcileStatus(status);
+	}
+	/** Recover a display estimate after a sleep or clock change without blocking a user action on the network. */
+	async checkDeadlineClock(): Promise<void> {
+		const metadata = this.metadata; const auth = this.auth; const previous = metadata?.serverStatus;
+		if (!metadata || !auth || previous?.state !== 'active' || !previous.deadline || this.busy || this.disposed || this.archiving || this.submitting) { return; }
+		const generation = this.generation;
+		const requestedAt = this.readClock();
+		const status = await this.api.getStatus(auth, AbortSignal.timeout(this.requestTimeoutMs)).catch(() => undefined);
+		if (!status || this.disposed || this.busy || this.generation !== generation || this.metadata !== metadata
+			|| this.auth !== auth || metadata.serverStatus !== previous) { return; }
+		this.responseRequestedAt.set(status, requestedAt);
+		await this.run(() => this.reconcileStatus(status));
+	}
+	private async reconcileStatus(status: AssessmentServerStatus): Promise<void> {
 		// Verify recovery receipts before replacing the last accepted snapshot. A malformed
 		// status must not poison immutable receipt comparisons on the next retry.
 		if (this.metadata!.connection.mode === 'rails' && status.state === 'submitted'
@@ -570,7 +594,7 @@ export class AssessmentController {
 			|| metadata.connection.mode === 'rails' && status.state === 'submitted' && status.submission?.request_id !== metadata.submitRequestId
 			|| metadata.serverStatus.submission && (!status.submission || Object.entries(metadata.serverStatus.submission).some(([key, value]) => status.submission![key as keyof typeof status.submission] !== value))) { throw new AssessmentApiError('protocol'); }
 		metadata.serverStatus = structuredClone(status);
-		this.statusReceivedAt = this.responseRequestedAt.get(status) ?? process.hrtime.bigint(); this.scheduleCaptureDeadline();
+		this.statusReceivedAt = this.responseRequestedAt.get(status) ?? this.readClock(); this.scheduleCaptureDeadline();
 	}
 	private scheduleCaptureDeadline(): void {
 		clearTimeout(this.captureDeadlineTimer);
@@ -586,10 +610,18 @@ export class AssessmentController {
 		}, Math.max(0, Math.ceil(this.remainingCaptureMs(status))));
 		this.captureDeadlineTimer.unref?.();
 	}
-	private remainingCaptureMs(status: AssessmentServerStatus): number {
+	private remainingCaptureMs(status: AssessmentServerStatus, now = this.readClock().monotonic): number {
 		// Rails timing plus monotonic elapsed time; changing the local clock cannot extend capture.
 		return status.deadline ? Date.parse(status.deadline) - Date.parse(status.serverTime)
-			- Number(process.hrtime.bigint() - this.statusReceivedAt) / 1000000 : Infinity;
+			- Number(now - (this.statusReceivedAt?.monotonic ?? now)) / 1000000 : Infinity;
+	}
+	private estimateRemainingTime(status: AssessmentServerStatus | undefined): number | undefined {
+		if (!status?.deadline || status.state !== 'active' || !this.statusReceivedAt) { return; }
+		const now = this.readClock();
+		const elapsed = Number(now.monotonic - this.statusReceivedAt.monotonic) / 1000000;
+		// The wall clock is only a signal to recheck with Rails. It supplies no time to the estimate.
+		if (Math.abs(now.wall - this.statusReceivedAt.wall - elapsed) > clockDriftToleranceMs) { return; }
+		return Math.max(0, this.remainingCaptureMs(status, now.monotonic));
 	}
 	private async freeze(existingOnly = false): Promise<AssessmentFinalizationRequest> {
 		if (!this.metadata || !this.evidence.freezeFinalization) { throw new AssessmentApiError('recovery_required'); }
@@ -657,7 +689,7 @@ export class AssessmentController {
 	}
 	private async call<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
 		if (this.disposed) { throw new AssessmentApiError('cancelled'); }
-		const controller = new AbortController(); this.request = controller; const requestedAt = process.hrtime.bigint();
+		const controller = new AbortController(); this.request = controller; const requestedAt = this.readClock();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const response = await Promise.race([operation(controller.signal), new Promise<never>((_, reject) => {

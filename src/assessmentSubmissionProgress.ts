@@ -1,5 +1,6 @@
 import type { AssessmentFailure } from './assessmentApiClient';
 import type { AssessmentController, AssessmentSubmissionDiagnostic, AssessmentView } from './assessmentController';
+import { describeAssessmentDeadline } from './assessmentDeadline';
 
 const steps: Record<AssessmentSubmissionDiagnostic['step'], string> = {
 	stop_capture: 'Stopping assessment capture', save_intent: 'Saving submission recovery information',
@@ -57,7 +58,8 @@ export function formatAssessmentStatusBar(view: AssessmentView): string {
 		: submission.state === 'recovery' ? 'submission needs recovery'
 			: view.captureRecovery === 'resume' ? 'recording paused' : view.captureRecovery === 'submit' ? 'capture ended'
 			: view.state === 'unpaired' && view.archivedCount ? 'ready to pair' : view.state.replace(/_/g, ' ');
-	return `Assessment: ${label}${view.mode === 'mock' ? ' (mock)' : ''}`;
+	const remaining = describeAssessmentDeadline(view);
+	return `Assessment: ${label}${view.mode === 'mock' ? ' (mock)' : ''}${remaining ? ` · ${remaining.label}` : ''}`;
 }
 
 export function describeArchivedSubmission(view: AssessmentView): { label: string; detail: string } | undefined {

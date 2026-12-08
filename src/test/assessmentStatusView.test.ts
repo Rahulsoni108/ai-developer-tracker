@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import type { AssessmentView } from '../assessmentController';
 import { canRefreshAssessmentOverview, describeAssessmentOverview } from '../assessmentStatusView';
+import { formatAssessmentStatusBar } from '../assessmentSubmissionProgress';
 
 suite('Unified assessment status', () => {
 	const deadline = '2030-01-01T10:30:00.000Z';
@@ -17,6 +18,19 @@ suite('Unified assessment status', () => {
 		assert.equal(overview.submission.label, 'Not started');
 		assert.deepEqual(overview.actions, ['connect', 'submit']);
 		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canConnect: false }).actions, ['submit']);
+	});
+
+	test('shows a countdown and a five-minute cue only during the assessment window', () => {
+		assert.deepEqual(describeAssessmentOverview(current).remaining, { label: 'Waiting for verified server time', needsServerTime: true });
+		const near = { ...active, remainingMsEstimate: 300_000 };
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: near }).remaining, { label: 'About 5 min left', nearDeadline: true });
+		assert.match(formatAssessmentStatusBar(near), /About 5 min left/);
+		for (const [remainingMsEstimate, label, nearDeadline] of [[300_001, 'About 6 min left', false], [1, 'Less than 1 min left', true]] as const) {
+			assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...active, remainingMsEstimate } }).remaining, { label, nearDeadline });
+		}
+		assert.deepEqual(describeAssessmentOverview({ ...current, view: { ...near, state: 'recovery', captureRecovery: 'submit' } }).remaining, { label: 'Deadline reached' });
+		assert.equal(describeAssessmentOverview({ ...current, view: { ...near, state: 'submitted' } }).remaining, undefined);
+		assert.equal(describeAssessmentOverview({ ...current, view: { ...pending, remainingMsEstimate: 10_000 } }).remaining, undefined);
 	});
 
 	test('reports connection and zero captured messages independently, then shows saved replies', () => {

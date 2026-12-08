@@ -5,6 +5,7 @@ import type { AssessmentView } from './assessmentController';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { describeAssessmentStart } from './assessmentStartDiagnostics';
 import { describeArchivedSubmission, describeSubmission } from './assessmentSubmissionProgress';
+import { describeAssessmentDeadline } from './assessmentDeadline';
 
 export const assessmentStatusActions = {
 	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
@@ -110,7 +111,7 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
 	return {
 		notice: [notice, problem, archive].filter(Boolean).join('\n'), actions: statusActions(current, awaitingSubmission, submission.canRetry),
-		deadline: deadlineStatus(view), recording: { label: recordingLabel }, ai: captureStatus(capture, recording),
+		deadline: deadlineStatus(view), remaining: describeAssessmentDeadline(view), recording: { label: recordingLabel }, ai: captureStatus(capture, recording),
 		submission: { label: submissionDetail.label, detail: [submissionDetail.detail, delivery, pending].filter(Boolean).join('\n') },
 		previousSubmission: showingCurrent ? archivedSubmission : undefined
 	};
@@ -162,7 +163,7 @@ export function createAssessmentStatusPanel(getCurrent: () => CurrentAssessment,
 
 function statusHtml(): string {
 	const nonce = randomUUID();
-	const fields = { deadline: 'Official deadline', recording: 'Recording', ai: 'AI chat capture', submission: 'Submission', previousSubmission: 'Previous assessment' };
+	const fields = { deadline: 'Official deadline', remaining: 'Time remaining', recording: 'Recording', ai: 'AI chat capture', submission: 'Submission', previousSubmission: 'Previous assessment' };
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -196,9 +197,10 @@ function statusHtml(): string {
 <h1>Assessment Status</h1>
 <p id="notice" class="detail" hidden></p>
 <dl>${Object.entries(fields).map(([id, title]) => `
-	<div id="${id}-row"${id === 'previousSubmission' ? ' hidden' : ''}><dt>${title}</dt><dd${id === 'submission' ? ' aria-live="polite"' : ''}><strong id="${id}-label"></strong><p id="${id}-detail" class="detail" hidden></p></dd></div>`).join('')}
+	<div id="${id}-row"${id === 'previousSubmission' || id === 'remaining' ? ' hidden' : ''}><dt>${title}</dt><dd${id === 'submission' ? ' aria-live="polite"' : ''}><strong id="${id}-label"></strong><p id="${id}-detail" class="detail" hidden></p></dd></div>`).join('')}
 </dl>
 <div id="actions">${Object.entries(assessmentStatusActions).map(([id, label]) => `<button type="button" id="${id}" hidden>${label}</button>`).join('')}</div>
+<p id="submit-shortcut" class="detail" hidden>Default submit shortcut <kbd>${process.platform === 'darwin' ? '⌘K' : 'Ctrl+K'}</kbd>, then <kbd>${process.platform === 'darwin' ? '⌘⇧S' : 'Ctrl+Shift+S'}</kbd>.</p>
 <p id="refreshing" role="status">Loading assessment status…</p>
 </main>
 <script nonce="${nonce}">
@@ -220,6 +222,7 @@ function statusHtml(): string {
 		}
 		setText('notice', data.notice);
 		setText('refreshing', data.refreshing ? 'Checking server status…' : '');
+		document.getElementById('submit-shortcut').hidden = !data.actions.includes('submit');
 		for (const id of actions) {
 			const button = document.getElementById(id);
 			button.hidden = !data.actions.includes(id);

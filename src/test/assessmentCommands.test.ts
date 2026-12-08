@@ -1,7 +1,7 @@
 import { GRANT_DISCLOSURE_COMMAND, STATUS_DISCLOSURE_COMMAND, REVOKE_DISCLOSURE_COMMAND } from '../assessmentDisclosureCommands';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, assessmentServerAddress, createAssessmentSetupCommands, formatAssessmentStatus } from '../assessmentCommands';
+import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, CONFIRM_ASSESSMENT_SUBMISSION_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, assessmentServerAddress, createAssessmentSetupCommands, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
 
@@ -74,6 +74,15 @@ suite('Assessment VS Code commands', () => {
 		const commands = extension.packageJSON.contributes.commands as { command: string; title: string }[];
 		assert.equal(commands.find(command => command.command === 'ai-developer-tracker.startRecording')!.title, 'AI Developer Tracker: Start Recording (Manual / Development)');
 		assert.equal(commands.find(command => command.command === 'ai-developer-tracker.stopRecording')!.title, 'AI Developer Tracker: Stop Recording (Without Submitting)');
+	});
+	test('the submission shortcut targets confirmation and is inactive without an eligible recording', async () => {
+		const extension = vscode.extensions.all.find(candidate => candidate.packageJSON.name === 'ai-developer-tracker');
+		assert.ok(extension);
+		const binding = extension.packageJSON.contributes.keybindings.find((item: { command: string }) => item.command === CONFIRM_ASSESSMENT_SUBMISSION_COMMAND);
+		assert.equal(binding.key, 'ctrl+k ctrl+shift+s');
+		assert.equal(binding.mac, 'cmd+k cmd+shift+s');
+		assert.match(binding.when, /aiDeveloperTracker\.assessmentCanSubmit/);
+		await vscode.commands.executeCommand(CONFIRM_ASSESSMENT_SUBMISSION_COMMAND);
 	});
 	test('status text makes pending submission and mock timing limitations explicit without connection identifiers', () => {
 		const text = formatAssessmentStatus({ state: 'submission_pending', submissionRequested: true, mode: 'mock', uploadConsent: false, pendingEvents: 2,
