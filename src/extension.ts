@@ -15,7 +15,7 @@ import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AssessmentAiCaptureHealth, AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, describeAiCaptureHealth, stopAssessmentCaptureForWorkspaceChange } from './assessmentAiCaptureHealth';
-import { assessmentAiChoices, CONNECT_AI_CHAT_ACTION, LAUNCH_ASSESSMENT_AI_SESSION, suggestAssessmentChat, type TrackedAiProvider } from './assessmentAiSetup';
+import { assessmentAiChoices, assessmentChatAction, CONNECT_AI_CHAT_ACTION, LAUNCH_ASSESSMENT_AI_SESSION, suggestAssessmentChat, type TrackedAiProvider } from './assessmentAiSetup';
 import { RailsProcessorPolicyClient } from './processorPolicy';
 import { startRecordingCommand, stopRecordingCommand, type RecordingStartChoice } from './recordingCommands';
 import { DisclosureCaptureMonitor } from './disclosureCaptureMonitor';
@@ -319,8 +319,9 @@ export async function activate(context: vscode.ExtensionContext) {
 			const view = captureHealth.view;
 			const id = recording.sessionId;
 			if (id && activeAssessment?.mode === 'rails' && activeAssessment.isAssociatedSession(id) && activeWorkflow?.hasApprovedAiProviders(id)) {
-				void vscode.window.showInformationMessage(describeAiCaptureHealth(view), CONNECT_AI_CHAT_ACTION).then(selected => {
-					if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id) { void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); }
+				const action = assessmentChatAction(view.connectedSessions);
+				void vscode.window.showInformationMessage(describeAiCaptureHealth(view), action).then(selected => {
+					if (selected === action && recording.sessionId === id) { void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND); }
 				});
 			} else { void vscode.window.showInformationMessage(describeAiCaptureHealth(view)); }
 			return view;
@@ -1109,8 +1110,9 @@ export async function activate(context: vscode.ExtensionContext) {
 	}, message => {
 		const id = recording.sessionId;
 		if (!id || !activeWorkflow?.hasApprovedAiProviders(id) || !assessment.isAssociatedSession(id)) { void vscode.window.showInformationMessage(message); return; }
-		void vscode.window.showInformationMessage(`${message} AI chat capture is optional.`, CONNECT_AI_CHAT_ACTION).then(selected => {
-			if (selected === CONNECT_AI_CHAT_ACTION && recording.sessionId === id && assessment.isAssociatedSession(id)) {
+		const action = assessmentChatAction(captureHealth.view.connectedSessions);
+		void vscode.window.showInformationMessage(`${message} AI chat capture is optional.`, action).then(selected => {
+			if (selected === action && recording.sessionId === id && assessment.isAssociatedSession(id)) {
 				void vscode.commands.executeCommand(CONNECT_AI_CHAT_COMMAND);
 			}
 		});

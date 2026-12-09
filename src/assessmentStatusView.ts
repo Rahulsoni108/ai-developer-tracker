@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { AiCaptureHealthView } from './assessmentAiCaptureHealth';
+import { assessmentChatAction, CONNECT_AI_CHAT_ACTION } from './assessmentAiSetup';
 import type { AssessmentView } from './assessmentController';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { describeAssessmentStart } from './assessmentStartDiagnostics';
@@ -9,7 +10,7 @@ import { describeAssessmentDeadline } from './assessmentDeadline';
 import { assessmentSupportDetails, copyAssessmentSupportPreview, type AssessmentSupportEnvironment } from './assessmentSupportDetails';
 
 export const assessmentStatusActions = {
-	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
+	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: CONNECT_AI_CHAT_ACTION,
 	taskBrief: 'View Task Brief', submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
 } as const;
 export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
@@ -117,6 +118,7 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
 	return {
 		notice: [notice, problem, archive].filter(Boolean).join('\n'), actions: statusActions(current, awaitingSubmission, submission.canRetry),
+		connectLabel: assessmentChatAction(capture?.connectedSessions ?? 0),
 		deadline: deadlineStatus(view), remaining: describeAssessmentDeadline(view), recording: { label: recordingLabel }, ai: captureStatus(capture, recording),
 		submission: { label: submissionDetail.label, detail: [submissionDetail.detail, delivery, pending].filter(Boolean).join('\n') },
 		previousSubmission: showingCurrent ? archivedSubmission : undefined
@@ -268,6 +270,7 @@ function statusHtml(): string {
 		if (support.hidden) support.open = false;
 		copySupport.disabled = data.refreshing || data.running;
 		document.getElementById('submit-shortcut').hidden = !data.actions.includes('submit');
+		document.getElementById('connect').textContent = data.connectLabel;
 		for (const id of actions) {
 			const button = document.getElementById(id);
 			button.hidden = !data.actions.includes(id);
