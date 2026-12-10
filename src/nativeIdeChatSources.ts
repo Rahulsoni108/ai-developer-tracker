@@ -25,6 +25,8 @@ const SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_CANDIDATES = 20;
 const MAX_COPILOT_BYTES = 8 * 1024 * 1024;
 const MAX_CURSOR_MESSAGES = 2048;
+const MAX_CURSOR_HEADER_CHUNKS = 256;
+const MAX_CURSOR_HEADER_CHUNK_SIZE = 256;
 
 async function localFile(path: string) {
 	const stat = await lstat(path);
@@ -68,31 +70,59 @@ export async function cursorChats(dbPath: string, storageWorkspaceId: string, wo
 function readCursorMessages(reader: DatabaseSync, chatId: string, sinceMs: number): NativeIdeMessage[] {
 	const storeKey = 'composerData:' + chatId;
 	const state = reader.prepare(`SELECT json_extract(value, '$.generatingBubbleIds') AS generating,
-		json_extract(value, '$.status') AS status, json_type(value, '$.fullConversationHeadersOnly') AS headers
+		json_extract(value, '$.status') AS status, json_type(value, '$.fullConversationHeadersOnly') AS headers,
+		json_type(value, '$.headerLog') AS headerLog, json_extract(value, '$.headerLog.chunkSize') AS chunkSize,
+		json_extract(value, '$.headerLog.chunkCount') AS chunkCount, json_extract(value, '$.headerLog.count') AS headerCount
 		FROM cursorDiskKV WHERE key = ?`).get(storeKey);
 	const generating: unknown = typeof state?.generating === 'string' ? JSON.parse(state.generating) : undefined;
-	if (!Array.isArray(generating) || generating.some(id => typeof id !== 'string') || state?.headers !== 'array') {
+	if (!state || !Array.isArray(generating) || generating.some(id => typeof id !== 'string')) {
 		throw new Error('Cursor chat cannot be verified');
 	}
-	const bubbles = reader.prepare(`SELECT json_extract(bubble.value, '$.bubbleId') AS id,
+	let headerSource = "SELECT key, json_extract(value, '$.fullConversationHeadersOnly') AS headers FROM cursorDiskKV WHERE key = ?";
+	let headerKeys = [storeKey];
+	if (state.headerLog === 'object') {
+		const { chunkSize, chunkCount, headerCount } = state;
+		if (typeof chunkSize !== 'number' || !Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > MAX_CURSOR_HEADER_CHUNK_SIZE
+			|| typeof headerCount !== 'number' || !Number.isSafeInteger(headerCount) || headerCount < 0
+			|| typeof chunkCount !== 'number' || chunkCount !== Math.ceil(headerCount / chunkSize) || chunkCount > MAX_CURSOR_HEADER_CHUNKS) {
+			throw new Error('Cursor chat header log cannot be verified');
+		}
+		if (!chunkCount) { return []; }
+		// Use only the declared chunks of the selected chat, in the same snapshot as its bubbles.
+		headerKeys = Array.from({ length: chunkCount }, (_, index) => `composerConvHeaders:${chatId}:${String(index).padStart(6, '0')}`);
+		const placeholders = headerKeys.map(() => '?').join(', ');
+		const chunks = reader.prepare(`SELECT json_type(value) AS kind, json_array_length(value) AS entries
+			FROM cursorDiskKV WHERE key IN (${placeholders}) ORDER BY key`).all(...headerKeys);
+		if (chunks.length !== chunkCount || chunks.some((chunk, index) =>
+			chunk.kind !== 'array' || chunk.entries !== Math.min(chunkSize, headerCount - index * chunkSize))) {
+			throw new RetryableIdeReadError('Cursor chat header log is incomplete');
+		}
+		headerSource = `SELECT key, value AS headers FROM cursorDiskKV WHERE key IN (${placeholders})`;
+	} else if (state.headers !== 'array') {
+		throw new Error('Cursor chat cannot be verified');
+	}
+	const bubbles = reader.prepare(`WITH header_chunks AS (${headerSource})
+		SELECT json_extract(bubble.value, '$.bubbleId') AS id,
 		json_extract(bubble.value, '$.type') AS role, json_extract(bubble.value, '$.createdAt') AS created,
 		json_extract(h.value, '$.grouping.isRenderable') AS renderable, json_extract(h.value, '$.grouping.isSimulatedMsg') AS simulated,
 		json_extract(h.value, '$.grouping.isKeptFinalAiVisibleOutsideWorkedForGroup') AS visibleReply,
 		json_extract(h.value, '$.grouping.turnDurationMs') AS turnDuration, json_extract(h.value, '$.type') AS headerRole,
 		substr(json_extract(bubble.value, '$.text'), 1, 24000) AS text
-		FROM cursorDiskKV chat, json_each(chat.value, '$.fullConversationHeadersOnly') h
+		FROM header_chunks chat, json_each(chat.headers) h
 		JOIN cursorDiskKV bubble ON bubble.key = ? || json_extract(h.value, '$.bubbleId')
-		WHERE chat.key = ? AND json_extract(h.value, '$.createdAt') >= ?
+		WHERE json_extract(h.value, '$.createdAt') >= ?
 		AND json_extract(bubble.value, '$.bubbleId') = json_extract(h.value, '$.bubbleId')
-		ORDER BY h.key LIMIT ?`)
-		.all('bubbleId:' + chatId + ':', storeKey, new Date(sinceMs).toISOString(), MAX_CURSOR_MESSAGES + 1);
+		ORDER BY chat.key, h.key LIMIT ?`)
+		.all(...headerKeys, 'bubbleId:' + chatId + ':', new Date(sinceMs).toISOString(), MAX_CURSOR_MESSAGES + 1);
 	if (bubbles.length > MAX_CURSOR_MESSAGES) { throw new Error('Cursor message limit reached'); }
 
 	const messages: NativeIdeMessage[] = [];
 	let turn: { id: string; reply?: NativeIdeMessage; completed: boolean; streaming: boolean } | undefined;
 	for (const { id, role, headerRole, created, renderable, simulated, visibleReply, turnDuration, text } of bubbles) {
 		const timestampMs = typeof created === 'string' ? Date.parse(created) : NaN;
-		const eligible = typeof id === 'string' && SESSION_ID.test(id) && validTime(timestampMs) && timestampMs > sinceMs
+		// Segmented replies add a suffix to the UUID. Keep the full ID for the streaming check.
+		const eligible = typeof id === 'string' && SESSION_ID.test(role === 2 ? id.replace(/\/s:\d{1,6}$/, '') : id)
+			&& validTime(timestampMs) && timestampMs > sinceMs
 			&& role === headerRole && renderable === 1 && !simulated;
 		if (headerRole === 1) {
 			if (turn?.reply && turn.completed && !turn.streaming) { messages.push(turn.reply); }

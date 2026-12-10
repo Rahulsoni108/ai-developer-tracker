@@ -325,8 +325,18 @@ suite('Native IDE chat capture', () => {
 			}
 			return id;
 		};
-		const storeState = (status: string, generatingBubbleIds: string[] = []) => {
-			save.run('composerData:' + selected, JSON.stringify({ status, generatingBubbleIds, fullConversationHeadersOnly: [...headers.values()] }));
+		const storeState = (status: string, generatingBubbleIds: string[] = [], chunked = false) => {
+			const items = [...headers.values()];
+			const chunkSize = 2;
+			const chunkCount = Math.ceil(items.length / chunkSize);
+			const headerLog = chunked ? { count: items.length, chunkCount, chunkSize } : undefined;
+			if (chunked) {
+				for (let index = 0; index < chunkCount; index++) {
+					save.run(`composerConvHeaders:${selected}:${String(index).padStart(6, '0')}`,
+						JSON.stringify(items.slice(index * chunkSize, (index + 1) * chunkSize)));
+				}
+			}
+			save.run('composerData:' + selected, JSON.stringify({ status, generatingBubbleIds, headerLog, fullConversationHeadersOnly: chunked ? [] : items }));
 		};
 		save.run('composerData:' + other, 'this content must never be parsed');
 		bubble(selected, 1, start - 10, { text: 'past prompt' });
@@ -370,14 +380,14 @@ suite('Native IDE chat capture', () => {
 			bubble(other, 1, start + 2, { text: 'private unrelated prompt' });
 			bubble(selected, 2, start + 3, { textDescription: 'generated summary', completedAtMs: start + 5 });
 			bubble(selected, 2, start + 4, { text: 'internal progress text' });
-			const stream = bubble(selected, 2, start + 5, { text: 'still streaming' }, { visibleReply: true });
-			storeState('generating', [stream]);
+			const stream = bubble(selected, 2, start + 5, { text: 'still streaming' }, { visibleReply: true }, `${randomUUID()}/s:1`);
+			storeState('generating', [stream], true);
 			await capture.poll();
 			assert.deepEqual(events.map(event => event.eventType), ['ai.prompt.submitted']);
 
 			now = start + 40;
 			bubble(selected, 2, start + 5, { text: 'final answer', allThinkingBlocks: ['private reasoning'] }, { visibleReply: true }, stream);
-			storeState('completed');
+			storeState('completed', [], true);
 			await capture.poll();
 			await capture.poll();
 			assert.deepEqual(events.map(event => [event.sourceSessionId, event.eventType, 'text' in event.payload ? event.payload.text : null]),

@@ -2,6 +2,8 @@ import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import type { NativeProvider } from './assessmentNativeSession';
 
 export const CONNECT_AI_CHAT_ACTION = 'Connect AI Chat';
+export const assessmentChatAction = (connectedSessions: number): string =>
+	connectedSessions > 0 ? 'Connect Another AI Chat' : CONNECT_AI_CHAT_ACTION;
 export const LAUNCH_ASSESSMENT_AI_SESSION = 'ai-developer-tracker.launchAssessmentAiSession';
 export type TrackedAiProvider = 'codex' | 'claude';
 export type AssessmentAiChoice = (

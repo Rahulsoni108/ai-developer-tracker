@@ -18,6 +18,7 @@ suite('Unified assessment status', () => {
 		assert.match(overview.ai.detail!, /optional/);
 		assert.equal(overview.submission.label, 'Not started');
 		assert.deepEqual(overview.actions, ['connect', 'submit']);
+		assert.equal(overview.connectLabel, 'Connect AI Chat');
 		assert.deepEqual(describeAssessmentOverview({ ...current, recordingId: 'active-recording', canConnect: false }).actions, ['submit']);
 	});
 
@@ -50,6 +51,7 @@ suite('Unified assessment status', () => {
 			readers: [{ provider: 'cursor' as const, state: 'ready' as const }, { provider: 'codex' as const, state: 'interrupted' as const }],
 			prompts: 0, responses: 0, countsLimited: false } };
 		const waiting = describeAssessmentOverview(source).ai;
+		assert.equal(describeAssessmentOverview(source).connectLabel, 'Connect Another AI Chat');
 		assert.equal(waiting.label, 'Ready');
 		assert.match(waiting.detail!, /Cursor \(ready\), Codex \(interrupted\)/);
 		assert.match(waiting.detail!, /Waiting for the first captured message/);

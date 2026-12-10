@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import type { AssessmentController, AssessmentView } from './assessmentController';
 import { CONNECT_AI_CHAT_COMMAND, type AiCaptureHealthView } from './assessmentAiCaptureHealth';
 import { createSubmissionCommand, describeArchivedSubmission, describeSubmission, formatAssessmentStatusBar } from './assessmentSubmissionProgress';
-import { assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
+import { PAIRING_CODE_EXPIRED_MESSAGE, assessmentStatusActions, createAssessmentStatusPanel, describeAssessmentOverview } from './assessmentStatusView';
 import { isRailsPairingCode } from './railsAssessmentApiClient';
 import { validOrigin } from './evidenceApproval';
 import { openAssessmentFolder } from './assessmentWorkspacePicker';
@@ -70,7 +70,9 @@ export function createAssessmentSetupCommands(controller: Pick<AssessmentControl
 		if (controller.canReconnect !== reconnect || controller.hasUnfinishedConnection && !reconnect) { ui.info(existingConnection); return false; }
 		await controller.pair(code.trim());
 		const view = controller.view;
-		if (view.reason === 'rejected') {
+		if (view.reason === 'pairing_code_expired') {
+			ui.warn(PAIRING_CODE_EXPIRED_MESSAGE);
+		} else if (view.reason === 'rejected') {
 			ui.warn(mockEnabled ? 'Enter DEMO-ASSESSMENT to pair the local mock assessment.'
 				: reconnect ? 'Check the fresh code on the verified page for this same assessment. If the code was already used, generate a new one.'
 					: 'Please check your pairing code and try again. Each code can be used once. If you already paired in another IDE, continue there.');

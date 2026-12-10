@@ -36,7 +36,7 @@ export interface AssessmentApiClient {
 	getTaskBrief?(auth: AssessmentAuthentication, signal: AbortSignal): Promise<AssessmentTaskBrief>;
 	submit(auth: AssessmentAuthentication, request: { requestId: string; localRecordingSessionIds: string[]; retainedEventCount: number; finalization?: AssessmentFinalizationRequest }, signal: AbortSignal): Promise<AssessmentServerStatus>;
 }
-export const ASSESSMENT_FAILURES = ['unavailable', 'rejected', 'authentication', 'protocol', 'storage', 'consent_required',
+export const ASSESSMENT_FAILURES = ['unavailable', 'rejected', 'pairing_code_expired', 'authentication', 'protocol', 'storage', 'consent_required',
 	'finalization_unavailable', 'recording_busy', 'evidence_pending', 'cancelled', 'session_ended', 'recovery_required'] as const;
 export type AssessmentFailure = (typeof ASSESSMENT_FAILURES)[number];
 export class AssessmentApiError extends Error {

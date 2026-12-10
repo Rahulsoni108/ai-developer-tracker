@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { AiCaptureHealthView } from './assessmentAiCaptureHealth';
+import { assessmentChatAction, CONNECT_AI_CHAT_ACTION } from './assessmentAiSetup';
 import type { AssessmentView } from './assessmentController';
 import { DISCLOSURE_SOURCE_LABELS } from './assessmentDisclosure';
 import { describeAssessmentStart } from './assessmentStartDiagnostics';
@@ -8,8 +9,10 @@ import { describeArchivedSubmission, describeSubmission } from './assessmentSubm
 import { describeAssessmentDeadline } from './assessmentDeadline';
 import { assessmentSupportDetails, copyAssessmentSupportPreview, type AssessmentSupportEnvironment } from './assessmentSupportDetails';
 
+export const PAIRING_CODE_EXPIRED_MESSAGE = 'This pairing code has expired. Generate a new code on your verified assessment page and try again.';
+
 export const assessmentStatusActions = {
-	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: 'Connect AI Chat',
+	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: CONNECT_AI_CHAT_ACTION,
 	taskBrief: 'View Task Brief', submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
 } as const;
 export type AssessmentStatusAction = keyof typeof assessmentStatusActions;
@@ -109,7 +112,8 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 			+ 'Recording is paused. Resume Recording checks the connection and opens a fresh recording window after approval. Your deadline stays the same.'
 		: view.captureRecovery === 'submit' ? 'The capture deadline has passed. Submit Evidence sends the previously approved evidence for this assessment.'
 			: view.captureRecovery === 'blocked' ? 'Recording is stopped. Contact your assessment organizer to check your access and permissions.' : '';
-	const problem = current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
+	const problem = view.reason === 'pairing_code_expired' ? PAIRING_CODE_EXPIRED_MESSAGE
+		: current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
 		: !awaitingSubmission && view.lastStart?.status === 'failed' && (!captureNotice || view.captureRecovery === 'resume')
 			? [captureNotice, describeAssessmentStart(view.lastStart)].filter(Boolean).join('\n')
 		: captureNotice || (recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'
@@ -117,6 +121,7 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 	const archive = view.archivedCount ? `${view.archivedCount} archived locally (${view.archivedUnconfirmedCount ?? 0} with unconfirmed submission).` : '';
 	return {
 		notice: [notice, problem, archive].filter(Boolean).join('\n'), actions: statusActions(current, awaitingSubmission, submission.canRetry),
+		connectLabel: assessmentChatAction(capture?.connectedSessions ?? 0),
 		deadline: deadlineStatus(view), remaining: describeAssessmentDeadline(view), recording: { label: recordingLabel }, ai: captureStatus(capture, recording),
 		submission: { label: submissionDetail.label, detail: [submissionDetail.detail, delivery, pending].filter(Boolean).join('\n') },
 		previousSubmission: showingCurrent ? archivedSubmission : undefined
@@ -268,6 +273,7 @@ function statusHtml(): string {
 		if (support.hidden) support.open = false;
 		copySupport.disabled = data.refreshing || data.running;
 		document.getElementById('submit-shortcut').hidden = !data.actions.includes('submit');
+		document.getElementById('connect').textContent = data.connectLabel;
 		for (const id of actions) {
 			const button = document.getElementById(id);
 			button.hidden = !data.actions.includes(id);
