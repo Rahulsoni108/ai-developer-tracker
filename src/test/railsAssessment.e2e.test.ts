@@ -57,6 +57,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 	let receipts: Map<string, Record<string, unknown>>; let requests: { path: string; method: string; body: Record<string, unknown>; authenticated: boolean }[];
 	let received: UploadBody[]; let accepted: Set<string>; let serverBindings: string[]; let starts: Map<string, string>; let startedAt: string | undefined; let deadline: string | undefined;
 	let revoked: boolean; let codeUsed: boolean; let failStart: boolean; let uploadMode: string; let controlMutation: ((path: string, data: unknown) => unknown) | undefined;
+	let codeExpired: boolean;
 	let disclosures: Map<string, DisclosureReceipt>;
 	let holdUpload: (() => void) | undefined; let failRegistration: boolean;
 	let currentSessionId: string; let currentToken: string; let currentPairCode: string;
@@ -119,6 +120,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		serverOffsetMs = 0; root = await mkdtemp(join(tmpdir(), 'rails-assessment-')); state = new Map(); secrets = new Map();
 		receipts = new Map(); disclosures = new Map(); requests = []; received = []; accepted = new Set(); serverBindings = []; starts = new Map();
 		startedAt = undefined; deadline = undefined; revoked = false; codeUsed = false; failStart = false; uploadMode = 'success'; controlMutation = undefined;
+		codeExpired = false;
 		uploadConsent = true; recordingConsent = true; holdUpload = undefined; failRegistration = false;
 		submission = undefined; finalized = undefined; finalizeMode = 'success'; currentSessionId = '42'; currentToken = TOKEN; currentPairCode = PAIR_CODE;
 		server = createServer({ key, cert }, (request, response) => { void (async () => {
@@ -132,6 +134,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 				if (body.reconnect_session_id !== undefined && (body.reconnect_session_id !== currentSessionId || startedAt || serverBindings.length)) {
 					json(response, { error: 'Pairing rejected.' }, 401); return;
 				}
+				if (codeExpired) { json(response, { error: 'Pairing code expired.', code: 'pairing_code_expired' }, 401); return; }
 				assert.equal(request.headers.authorization, undefined); codeUsed = true;
 				control({ ...fixture.pair, coding_session_id: currentSessionId, api_origin: origin, upload_endpoint: origin + BASE + '/events', credential: currentToken,
 					credential_expires_at: new Date(Date.now() + 7200000).toISOString(), status: status() }); return;
@@ -540,7 +543,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		assert.equal(consent?.receipt, undefined); assert.equal(await queue.getPendingCount(), 0);
 	});
 
-	test('distinguishes rejected pairing codes from rejected bearer credentials and allows a valid retry', async () => {
+	test('distinguishes expired and rejected pairing codes from rejected bearer credentials and allows a valid retry', async () => {
 		const rejected = { code: 'rejected' };
 		assert.equal(controller.hasUnfinishedConnection, false);
 		await assert.rejects(api.pair('123456', AbortSignal.timeout(1000)), rejected);
@@ -550,11 +553,19 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		assert.equal(controller.view.reason, 'rejected');
 		assert.equal(recording.isRecording, false);
 
+		codeExpired = true;
 		await controller.pair(PAIR_CODE);
+		assert.equal(controller.view.reason, 'pairing_code_expired');
+		assert.equal(controller.hasUnfinishedConnection, false);
+		assert.equal(recording.isRecording, false);
+
+		codeExpired = false;
+		currentPairCode = 'ABCD-EFGH-JKLM-NPQ2';
+		await controller.pair(currentPairCode);
 		assert.equal(controller.view.state, 'paired');
 		assert.equal(controller.view.reason, undefined);
 		assert.equal(controller.hasUnfinishedConnection, true);
-		await assert.rejects(api.pair(PAIR_CODE, AbortSignal.timeout(1000)), rejected);
+		await assert.rejects(api.pair(currentPairCode, AbortSignal.timeout(1000)), rejected);
 
 		const auth = await identity();
 		revoked = true;

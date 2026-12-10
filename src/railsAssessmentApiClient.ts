@@ -26,6 +26,18 @@ export function isRailsPairingCode(code: string): boolean {
 		&& /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{16}$/.test(code.replace(/-/g, '').toUpperCase());
 }
 
+function pairingRejection(response: { contentType?: string; body: string }): AssessmentApiError {
+	if (/^application\/json(?:\s*;|$)/i.test(response.contentType ?? '')) {
+		try {
+			const error = parseRailsControlResponse(response.body);
+			if (exactObject(error, ['error', 'code']) && typeof error.error === 'string' && error.code === 'pairing_code_expired') {
+				return new AssessmentApiError('pairing_code_expired');
+			}
+		} catch { /* Legacy or malformed rejection responses still get the generic pairing guidance. */ }
+	}
+	return new AssessmentApiError('rejected');
+}
+
 interface PermitScope { binding: AssessmentApprovalBinding; localSessionId: string; batchId: string; eventIds: string[]; endpoint: string; credentialDigest: string }
 /** Process-local capability issued only after authenticated Rails status and receipt/scope validation.
  * Pins the reviewed R4.2D protocol; it is not a server capability advertisement or execution attestation. */
@@ -156,7 +168,7 @@ export class RailsAssessmentApiClient implements AssessmentApiClient, EvidenceCo
 			const response = await this.transport.send({ endpoint: new URL(BASE + path, this.origin), method, ...(auth ? { token: auth.credential } : {}),
 				body: body === undefined ? '' : JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
 				...(maxResponseBytes === undefined ? {} : { maxResponseBytes }) });
-			if (response.status === 401 && path === '/pair') { throw new AssessmentApiError('rejected'); }
+			if (response.status === 401 && path === '/pair') { throw pairingRejection(response); }
 			if ([401, 403].includes(response.status)) { throw new AssessmentApiError('authentication'); }
 			if (response.status !== 200) { throw new AssessmentApiError(response.status === 409 && path === '/finalize' ? 'evidence_pending' : response.status === 409 || response.status === 422 ? 'rejected'
 				: response.status >= 300 && response.status < 400 ? 'protocol' : 'unavailable'); }

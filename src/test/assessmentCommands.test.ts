@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { ARCHIVE_ASSESSMENT_COMMAND, ASSESSMENT_STATUS_COMMAND, CONFIRM_ASSESSMENT_SUBMISSION_COMMAND, PAIR_ASSESSMENT_COMMAND, SET_UP_ASSESSMENT_COMMAND, START_ASSESSMENT_COMMAND, SUBMIT_ASSESSMENT_COMMAND, assessmentServerAddress, createAssessmentSetupCommands, formatAssessmentStatus } from '../assessmentCommands';
 import type { AssessmentView } from '../assessmentController';
 import { AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND } from '../assessmentAiCaptureHealth';
+import { describeAssessmentOverview } from '../assessmentStatusView';
 
 suite('Assessment VS Code commands', () => {
 	test('accepts a copied HTTPS origin and rejects additional URL components', () => {
@@ -46,6 +47,22 @@ suite('Assessment VS Code commands', () => {
 		});
 		await commands.setup();
 		assert.equal(selections, 1);
+	});
+	test('guided setup asks for a new code when Rails confirms expiry', async () => {
+		const view: AssessmentView = { mode: 'rails', state: 'unpaired', uploadConsent: false };
+		const controller = {
+			mode: 'rails' as const, hasUnfinishedConnection: false, canReconnect: false, view,
+			pair: async () => { view.state = 'error'; view.reason = 'pairing_code_expired'; },
+			start: async () => assert.fail('Must not start after expiry'),
+		};
+		const warnings: string[] = [];
+		const commands = createAssessmentSetupCommands(controller, false, {
+			readCode: async () => 'ABCD-EFGH-JKLM-NPQR', confirmMock: async () => false,
+			info: () => {}, warn: message => warnings.push(message), recoverStart: async () => false,
+		});
+		await commands.setup();
+		assert.deepEqual(warnings, ['This pairing code has expired. Generate a new code on your verified assessment page and try again.']);
+		assert.match(describeAssessmentOverview({ view, canConnect: false, hasConnection: false }).notice, /This pairing code has expired/);
 	});
 	test('registers assessment and archive commands and defaults to an unpaired non-recording state without a backend', async function () {
 		this.timeout(15000);

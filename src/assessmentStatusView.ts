@@ -9,6 +9,8 @@ import { describeArchivedSubmission, describeSubmission } from './assessmentSubm
 import { describeAssessmentDeadline } from './assessmentDeadline';
 import { assessmentSupportDetails, copyAssessmentSupportPreview, type AssessmentSupportEnvironment } from './assessmentSupportDetails';
 
+export const PAIRING_CODE_EXPIRED_MESSAGE = 'This pairing code has expired. Generate a new code on your verified assessment page and try again.';
+
 export const assessmentStatusActions = {
 	setup: 'Continue Setup', pairNew: 'Pair New Assessment', reconnect: 'Reconnect Assessment', resume: 'Resume Recording', connect: CONNECT_AI_CHAT_ACTION,
 	taskBrief: 'View Task Brief', submit: 'Stop & Submit', submitEvidence: 'Submit Evidence', retry: 'Retry Submission'
@@ -110,7 +112,8 @@ export function describeAssessmentOverview(current: CurrentAssessment) {
 			+ 'Recording is paused. Resume Recording checks the connection and opens a fresh recording window after approval. Your deadline stays the same.'
 		: view.captureRecovery === 'submit' ? 'The capture deadline has passed. Submit Evidence sends the previously approved evidence for this assessment.'
 			: view.captureRecovery === 'blocked' ? 'Recording is stopped. Contact your assessment organizer to check your access and permissions.' : '';
-	const problem = current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
+	const problem = view.reason === 'pairing_code_expired' ? PAIRING_CODE_EXPIRED_MESSAGE
+		: current.canReconnect ? 'This pairing is no longer accepted. Generate a fresh code on the verified page for this assessment, then reconnect.'
 		: !awaitingSubmission && view.lastStart?.status === 'failed' && (!captureNotice || view.captureRecovery === 'resume')
 			? [captureNotice, describeAssessmentStart(view.lastStart)].filter(Boolean).join('\n')
 		: captureNotice || (recovery ? view.reason === 'unavailable' ? 'Could not reach the assessment server. Check your connection and open Assessment Status again.'

@@ -25,6 +25,7 @@ const guidance: Record<AssessmentFailure, { message: string; retry: boolean }> =
 	session_ended: { message: 'Capture has ended. Previously approved evidence can still be submitted late when Rails permits it. Retry Stop & Submit; revoked or otherwise ineligible assessments require support.', retry: true },
 	recording_busy: { message: 'An unrelated manual recording is active. Use Stop Recording (Without Submitting), then retry Stop & Submit for this assessment. Its evidence will not be attached to this assessment.', retry: false },
 	rejected: { message: 'Rails rejected the operation, or no eligible assessment is paired. Check Assessment Status and contact support if this assessment should be eligible.', retry: false },
+	pairing_code_expired: { message: 'The pairing code has expired. Open Assessment Status for the next step.', retry: false },
 	finalization_unavailable: { message: 'This server does not provide the supported finalization contract. Contact support; stopping local recording cannot finalize the assessment.', retry: false },
 	cancelled: { message: 'The submission attempt was interrupted. Check Assessment Status, then retry Stop & Submit if submission remains unconfirmed.', retry: true }
 };
