@@ -31,7 +31,7 @@ export interface AssessmentNativeDiscoveryOptions {
 	maxPickerItems?: number;
 	/** Injected for testing */
 	notification?: (message: string, ...actions: string[]) => PromiseLike<string | undefined>;
-	picker?: (items: readonly NativeSessionPickItem[]) => PromiseLike<NativeSessionPickItem | undefined>;
+	picker?: (items: readonly NativeSessionPickItem[]) => PromiseLike<readonly NativeSessionPickItem[] | undefined>;
 	onDiagnostic?: (diagnostic: AssessmentNativeDiagnostic) => void;
 }
 
@@ -54,10 +54,10 @@ export const QUIET_ACTION = "Don't Ask Again For This Assessment";
 
 /** Manages automatic native Codex session discovery notifications during active assessments. */
 export class AssessmentNativeDiscovery {
-	private readonly declined = new Map<string, Set<string>>(); // recordingId -> Set<sourceFileId>
+	private readonly reviewed = new Map<string, Set<string>>(); // recordingId -> Set<sourceFileId>
 	private readonly quieted = new Set<string>(); // recordingId
-	private connecting = false;
-	private prompting = false;
+	private prompting?: string;
+	private deferred?: { recordingId: string; candidates: readonly CodexSessionRegistration[] };
 	private readonly lifecycleHandle: { dispose(): void };
 
 	constructor(
@@ -76,11 +76,15 @@ export class AssessmentNativeDiscovery {
 	/** Called by onCandidatesChanged when an assessment IS active. */
 	notify(candidates: readonly CodexSessionRegistration[]): void {
 		if (!this.recording.isRecording) { this.options.onDiagnostic?.('not_recording'); return; }
-		if (this.connecting || this.prompting) { this.options.onDiagnostic?.('busy'); return; }
-		if (!candidates.length) { return; }
 		const recordingId = this.recording.sessionId;
 		if (!recordingId) { return; }
 		if (this.isQuieted(recordingId)) { this.options.onDiagnostic?.('quieted'); return; }
+		if (this.prompting === recordingId) {
+			this.deferred = { recordingId, candidates };
+			this.options.onDiagnostic?.('busy');
+			return;
+		}
+		if (!candidates.length) { return; }
 
 		const checkAndPrompt = async () => {
 			try {
@@ -93,8 +97,8 @@ export class AssessmentNativeDiscovery {
 					return;
 				}
 
-				const declined = this.declined.get(recordingId) ?? new Set<string>();
-				const unvisited = candidates.filter(c => !declined.has(c.sourceFileId) && (c.status === 'eligible' || c.status === 'ambiguous'));
+				const reviewed = this.reviewed.get(recordingId);
+				const unvisited = candidates.filter(c => !reviewed?.has(c.sourceFileId) && (c.status === 'eligible' || c.status === 'ambiguous'));
 				if (!unvisited.length) {
 					this.options.onDiagnostic?.('candidates_declined');
 					return;
@@ -116,6 +120,14 @@ export class AssessmentNativeDiscovery {
 		void checkAndPrompt();
 	}
 
+	/** An explicit Connect AI Chat request can review sessions the candidate previously deferred. */
+	async reviewDetected(recordingId: string, candidates: readonly CodexSessionRegistration[]): Promise<boolean> {
+		const items = this.buildPickItems(candidates, this.connector.sessionsDirectory());
+		if (!items.length) { return false; }
+		await this.showPrompt(recordingId, items, true);
+		return true;
+	}
+
 	buildPickItems(candidates: readonly CodexSessionRegistration[], sessionsDirectory: string, maxItems = this.options.maxPickerItems ?? 10): NativeSessionPickItem[] {
 		const result: NativeSessionPickItem[] = [];
 		for (const candidate of candidates) {
@@ -126,27 +138,27 @@ export class AssessmentNativeDiscovery {
 			const label = `Codex session …${sessionSuffix}`;
 			const description = `Started ${createdDisplay}`;
 			const detail = `Workspace: ${workspaceDisplay} · Captures new prompts, responses and tool activity`;
-			const resolvedPath = this.connector.resolvePath?.(candidate.sourceFileId) ?? resolveSessionPath(sessionsDirectory, join, candidate);
+			const resolvedPath = this.connector.resolvePath ? this.connector.resolvePath(candidate.sourceFileId) : resolveSessionPath(sessionsDirectory, join, candidate);
 			if (!resolvedPath) { continue; }
 			result.push({ label, description, detail, sourceFileId: candidate.sourceFileId, resolvedPath });
 		}
 		return result;
 	}
 
-	private async showPrompt(recordingId: string, items: NativeSessionPickItem[]): Promise<void> {
-		if (this.prompting || this.connecting || this.isQuieted(recordingId) || this.recording.sessionId !== recordingId || !this.recording.isRecording) {
+	private async showPrompt(recordingId: string, items: NativeSessionPickItem[], requested = false): Promise<void> {
+		const isCurrent = () => this.recording.isRecording && this.recording.sessionId === recordingId;
+		if (this.prompting === recordingId || !isCurrent() || (!requested && this.isQuieted(recordingId))) {
 			return;
 		}
 
-		this.prompting = true;
+		this.prompting = recordingId;
 		try {
-			let chosenItem: NativeSessionPickItem | undefined;
+			let selected: readonly NativeSessionPickItem[] | undefined = items;
 
 			this.options.onDiagnostic?.('prompt_shown');
-			if (items.length === 1) {
+			if (items.length === 1 && !requested) {
 				const item = items[0];
-				const declined = this.declined.get(recordingId);
-				if (declined?.has(item.sourceFileId)) { return; }
+				if (this.reviewed.get(recordingId)?.has(item.sourceFileId)) { return; }
 
 				const notify = this.options.notification ?? defaultNotification;
 				const response = await notify(
@@ -154,7 +166,7 @@ export class AssessmentNativeDiscovery {
 					REVIEW_ACTION, NOT_NOW_ACTION, QUIET_ACTION
 				);
 
-				if (!this.recording.isRecording || this.recording.sessionId !== recordingId) { return; }
+				if (!isCurrent()) { return; }
 
 				if (response === QUIET_ACTION) {
 					this.quieted.add(recordingId);
@@ -162,7 +174,7 @@ export class AssessmentNativeDiscovery {
 					return;
 				}
 				if (response === NOT_NOW_ACTION) {
-					this.addDeclined(recordingId, item.sourceFileId);
+					this.markReviewed(recordingId, item.sourceFileId);
 					this.options.onDiagnostic?.('not_now_selected');
 					return;
 				}
@@ -170,50 +182,46 @@ export class AssessmentNativeDiscovery {
 					this.options.onDiagnostic?.('prompt_dismissed');
 					return;
 				} // dismissed
-				this.options.onDiagnostic?.('review_selected');
-				chosenItem = item;
-			} else {
+			} else if (items.length > 1) {
 				const picker = this.options.picker ?? defaultPicker;
-				const selected = await picker(items);
-				if (!this.recording.isRecording || this.recording.sessionId !== recordingId) { return; }
-				if (!selected) {
-					for (const item of items) { this.addDeclined(recordingId, item.sourceFileId); }
+				selected = await picker(items);
+				if (!isCurrent()) { return; }
+				if (!selected?.length) {
+					if (!requested) { for (const item of items) { this.markReviewed(recordingId, item.sourceFileId); } }
 					this.options.onDiagnostic?.('prompt_dismissed');
 					return;
 				}
-				this.options.onDiagnostic?.('review_selected');
-				chosenItem = selected;
 			}
 
-			if (!chosenItem || this.connecting) { return; }
-			if (!this.recording.isRecording || this.recording.sessionId !== recordingId) { return; }
-
-			this.connecting = true;
-			try {
-				const sessDir = this.connector.sessionsDirectory();
-				const workspaces = this.connector.workspaces();
-				const { resolvedPath, sourceFileId } = chosenItem;
-				const isCurrent = () => this.recording.isRecording && this.recording.sessionId === recordingId;
+			this.options.onDiagnostic?.('review_selected');
+			const sessDir = this.connector.sessionsDirectory();
+			const workspaces = this.connector.workspaces();
+			for (const { resolvedPath, sourceFileId } of selected) {
+				if (!isCurrent()) { break; }
 				const connected = await this.connector.connect(resolvedPath, sessDir, workspaces, async notice => {
 					if (!isCurrent()) { return false; }
 					const confirmed = await this.options.confirm(notice);
-					if (isCurrent() && !confirmed) { this.addDeclined(recordingId, sourceFileId); }
+					if (isCurrent() && !confirmed) { this.markReviewed(recordingId, sourceFileId); }
 					return confirmed && isCurrent();
 				});
-				if (connected) {
+				if (connected && isCurrent()) {
+					this.markReviewed(recordingId, sourceFileId);
 					this.options.onDiagnostic?.('connect_ready');
 				}
-			} finally {
-				this.connecting = false;
 			}
 		} finally {
-			this.prompting = false;
+			if (this.prompting === recordingId) {
+				this.prompting = undefined;
+				const deferred = this.deferred;
+				this.deferred = undefined;
+				if (deferred?.recordingId === recordingId && isCurrent()) { this.notify(deferred.candidates); }
+			}
 		}
 	}
 
-	private addDeclined(recordingId: string, sourceFileId: string): void {
-		if (!this.declined.has(recordingId)) { this.declined.set(recordingId, new Set()); }
-		this.declined.get(recordingId)!.add(sourceFileId);
+	private markReviewed(recordingId: string, sourceFileId: string): void {
+		if (!this.reviewed.has(recordingId)) { this.reviewed.set(recordingId, new Set()); }
+		this.reviewed.get(recordingId)!.add(sourceFileId);
 	}
 
 	/** Returns true if auto-discovery should be suppressed (quieted for this recording). */
@@ -223,10 +231,10 @@ export class AssessmentNativeDiscovery {
 
 	/** Clear tracking state when a new recording starts. */
 	recordingStarted(recordingId: string): void {
-		this.declined.delete(recordingId);
+		this.reviewed.clear();
 		this.quieted.delete(recordingId);
-		this.connecting = false;
-		this.prompting = false;
+		this.deferred = undefined;
+		this.prompting = undefined;
 	}
 
 	dispose(): void {
@@ -278,10 +286,11 @@ export async function defaultNotification(message: string, ...actions: string[])
 	return vscode.window.showInformationMessage(message, ...actions);
 }
 
-export async function defaultPicker(items: readonly NativeSessionPickItem[]): Promise<NativeSessionPickItem | undefined> {
+export async function defaultPicker(items: readonly NativeSessionPickItem[]): Promise<NativeSessionPickItem[] | undefined> {
 	const vscode = await getVscode();
-	return vscode.window.showQuickPick([...items], {
+	return vscode.window.showQuickPick(items.map(item => ({ ...item, picked: true })), {
+		canPickMany: true,
 		title: 'Detected Codex sessions for this assessment',
-		placeHolder: 'Choose a session to review its capture and sharing permissions'
+		placeHolder: 'Keep the assessment chats, then review capture and sharing for each'
 	});
 }
