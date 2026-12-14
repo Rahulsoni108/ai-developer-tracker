@@ -315,8 +315,10 @@ export async function activate(context: vscode.ExtensionContext) {
 		const action = 'Confirm & Connect This Session';
 		return await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, action) === action;
 	};
+	const codexChatWindowStart = (recordingId: string) => (activeWorkflow?.permits(recordingId, 'codex')
+		? activeAssessment?.assessmentStartedAtForRecording(recordingId) : undefined) ?? recording.startedAt;
 	const pendingCodexChats = (recordingId: string) => pendingAssessmentCodexChats(activeDiscovery?.getConfirmationCandidates() ?? [],
-		recordingId, recording.startedAt, (activeNativeCodex?.getApprovals(recordingId) ?? []).map(source => source.sourceSessionId));
+		recordingId, codexChatWindowStart(recordingId), (activeNativeCodex?.getApprovals(recordingId) ?? []).map(source => source.sourceSessionId));
 	context.subscriptions.push(aiCaptureStatus, captureHealth, assessmentStatusChanged,
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
 			const view = captureHealth.view;
@@ -421,7 +423,7 @@ export async function activate(context: vscode.ExtensionContext) {
 					async () => activeDiscovery?.scanNow());
 				if (recording.sessionId !== id || !workflow.permits(id, 'codex')) { return; }
 				if (!await activeAssessmentDiscovery?.reviewDetected(id, pendingCodexChats(id))) {
-					void vscode.window.showInformationMessage('No new Codex assessment chat was found. Open a new Codex chat in the assessment folder. Send a short setup message if needed to save it, then try Connect AI Chat again. Wait for capture to be ready before sending assessment prompts.');
+					void vscode.window.showInformationMessage('No Codex assessment chats are available to connect. Open a Codex chat in the assessment folder, then try Connect AI Chat again after the chat has saved. Wait for capture to be ready before sending assessment prompts.');
 				}
 			} catch {
 				if (recording.sessionId === id) {
@@ -547,6 +549,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			path: folder.uri.fsPath, workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex')
 		})), {
 			sessionsDirectory: codexConfiguration.inspect<string>('sessionsDirectory')?.globalValue,
+			discoverSince: codexChatWindowStart,
 			startToleranceMs: 30000,
 			watch: (root, created, changed) => {
 				const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root), '**/*.jsonl'), false, false, true);

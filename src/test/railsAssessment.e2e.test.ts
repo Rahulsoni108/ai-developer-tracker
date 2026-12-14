@@ -336,6 +336,7 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		await pairStart();
 		const first = await captureFile();
 		const originalDeadline = deadline;
+		const assessmentStartedAt = metadata().serverStatus.startedAt;
 		const requestId = metadata().submitRequestId;
 		failRegistration = true;
 		controller.reportCaptureInterruption(first.sessionId, 'unavailable'); recording.stop();
@@ -355,6 +356,9 @@ suite('Real Rails adapter and scoped assessment HTTPS pipeline', function () {
 		assert.equal(receipts.get(recording.sessionId!)?.state, 'active');
 		const resumed = await captureFile();
 		assert.notEqual(first.sessionId, resumed.sessionId);
+		assert.ok(assessmentStartedAt);
+		assert.equal(controller.assessmentStartedAtForRecording(resumed.sessionId), assessmentStartedAt);
+		assert.equal(controller.assessmentStartedAtForRecording(randomUUID()), undefined);
 		assert.deepEqual(serverBindings, [first.sessionId, resumed.sessionId]);
 		await controller.stopAndSubmit();
 		if (controller.view.state !== 'submitted') {

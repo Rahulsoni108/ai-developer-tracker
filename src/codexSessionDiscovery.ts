@@ -42,6 +42,8 @@ export interface DiscoveryOptions {
 	maxEntriesPerScan?: number;
 	maxRegistryEntries?: number;
 	startToleranceMs?: number;
+	/** An authorized assessment can span multiple local recording windows. */
+	discoverSince?: (recordingId: string) => string | undefined;
 	now?: () => Date;
 	watch?: (root: string, created: (file: string) => void, changed: (file: string) => void) => Disposable;
 	onCandidatesChanged?: (candidates: readonly CodexSessionRegistration[]) => void;
@@ -119,7 +121,7 @@ export class CodexSessionDiscovery implements RecordingLifecycle, Disposable {
 	started(sessionId: string): void {
 		this.stopRun();
 		this.registry.clear();
-		const run: Run = { id: sessionId, startMs: Date.parse(this.recording.startedAt!), scopes: [],
+		const run: Run = { id: sessionId, startMs: Date.parse(this.options.discoverSince?.(sessionId) ?? this.recording.startedAt!), scopes: [],
 			files: new Map(), directories: new Map(), sourceIds: new Map(), diagnostics: new Set(), candidateSignature: '' };
 		this.run = run;
 		this.enqueue(run, async () => {
