@@ -68,7 +68,7 @@ suite('AssessmentNativeDiscovery', function () {
 	let recording: RecordingController;
 	let connector: ReturnType<typeof makeConnector>;
 	let notifyResponses: (string | undefined)[];
-	let pickerResponse: NativeSessionPickItem | undefined;
+	let pickerResponse: NativeSessionPickItem[] | undefined;
 	let notifyCalls: { message: string; actions: string[] }[];
 	let pickerCalls: NativeSessionPickItem[][];
 	let shownNotices: string[];
@@ -212,13 +212,13 @@ suite('AssessmentNativeDiscovery', function () {
 			makeCandidate({ recordingSessionId: recording.sessionId! })
 		];
 		const discovery = makeDiscovery();
-		pickerResponse = {
+		pickerResponse = [{
 			label: 'Codex session …1234',
 			description: 'Started now',
 			detail: 'Workspace: test',
 			sourceFileId: candidates[0].sourceFileId,
 			resolvedPath: '/tmp/sessions/picked-exact.jsonl'
-		};
+		}];
 		discovery.notify(candidates);
 		await until(() => connector.enrollments.length >= 1, 4000);
 		assert.equal(connector.calls.length, 1);
@@ -233,7 +233,7 @@ suite('AssessmentNativeDiscovery', function () {
 			const candidates = Array.from({ length: candidateCount }, () => makeCandidate({ recordingSessionId: recording.sessionId! }));
 			const discovery = makeDiscovery(connector, async notice => { shownNotices.push(notice); return false; });
 			notifyResponses.push('Review Permissions');
-			pickerResponse = discovery.buildPickItems(candidates, '/tmp/sessions')[0];
+			pickerResponse = discovery.buildPickItems(candidates, '/tmp/sessions').slice(0, 1);
 			discovery.notify(candidates);
 			await until(() => shownNotices.length === 1);
 			assert.deepEqual(shownNotices, [fullNotice]);
@@ -247,6 +247,43 @@ suite('AssessmentNativeDiscovery', function () {
 			discovery.dispose();
 		});
 	}
+
+	test('reviews two detected chats without a file picker and requires each exact-session approval', async () => {
+		const candidates = [makeCandidate({ recordingSessionId: recording.sessionId! }), makeCandidate({ recordingSessionId: recording.sessionId! })];
+		const paths = new Map(candidates.map((candidate, index) => [candidate.sourceFileId, `/tmp/sessions/chat-${index}.jsonl`]));
+		const resolved = makeConnector(true, id => paths.get(id));
+		const discovery = makeDiscovery(resolved, async notice => {
+			shownNotices.push(notice);
+			return shownNotices.length === 1;
+		});
+		pickerResponse = discovery.buildPickItems(candidates, '/tmp/sessions');
+		assert.equal(await discovery.reviewDetected(recording.sessionId!, candidates), true);
+		assert.deepEqual(resolved.calls, [...paths.values()]);
+		assert.deepEqual(resolved.enrollments, ['/tmp/sessions/chat-0.jsonl']);
+		assert.equal(shownNotices.length, 2);
+		assert.equal(await discovery.reviewDetected(recording.sessionId!, [makeCandidate()]), false);
+		discovery.dispose();
+	});
+
+	test('offers a second chat discovered during review without offering the connected chat again', async () => {
+		const first = makeCandidate({ recordingSessionId: recording.sessionId! });
+		const second = makeCandidate({ recordingSessionId: recording.sessionId! });
+		let approveFirst!: (approved: boolean) => void;
+		const firstReview = new Promise<boolean>(resolve => { approveFirst = resolve; });
+		const discovery = makeDiscovery(connector, async notice => {
+			shownNotices.push(notice);
+			return shownNotices.length === 1 ? firstReview : true;
+		});
+		notifyResponses.push('Review Permissions', 'Review Permissions');
+		discovery.notify([first]);
+		await until(() => shownNotices.length === 1);
+		discovery.notify([first, second]);
+		approveFirst(true);
+		await until(() => connector.enrollments.length === 2);
+		assert.equal(pickerCalls.length, 0);
+		assert.equal(new Set(connector.enrollments).size, 2);
+		discovery.dispose();
+	});
 
 	test('stopping the assessment while full consent is open blocks enrollment', async () => {
 		const candidate = makeCandidate({ recordingSessionId: recording.sessionId! });

@@ -94,6 +94,29 @@ suite('Codex session discovery', () => {
 		assert.equal(summary.reasons.historical, 1); assert.equal(summary.reasons.outside_workspace, 1); assert.equal(summary.reasons.missing_metadata, 1);
 		assert.equal(summary.candidateCount, 0); assert.equal(JSON.stringify(summary).includes(temporary), false);
 	});
+
+	test('rediscovers same-assessment chats after recording resumes and still excludes earlier or out-of-workspace chats', async () => {
+		const assessmentStart = new Date(startMs).toISOString();
+		configure({ discoverSince: () => assessmentStart });
+		const chat = meta();
+		await session(chat);
+		await session(meta({ timestamp: new Date(startMs - 5000).toISOString() }));
+		await session(meta({ cwd: temporary }));
+		await start();
+		const [first] = discovery.getConfirmationCandidates();
+		assert.equal(first.sourceSessionId, chat.id);
+		assert.equal(await discovery.confirm(first.sourceFileId), true);
+
+		recording.stop();
+		startMs += 5000;
+		await start();
+		const candidates = discovery.getConfirmationCandidates();
+		assert.deepEqual(candidates.map(candidate => candidate.sourceSessionId), [chat.id]);
+		const [resumed] = candidates;
+		assert.equal(resumed.recordingSessionId, recording.sessionId);
+		assert.notEqual(resumed.recordingSessionId, first.recordingSessionId);
+		assert.equal(await discovery.openConfirmedSession(resumed.sourceFileId), undefined);
+	});
 	test('reports missing roots and CODEX_HOME mismatch without searching or printing the alternate home', async () => {
 		const previous = process.env.CODEX_HOME;
 		try {

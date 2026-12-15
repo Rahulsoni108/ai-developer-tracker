@@ -15,7 +15,8 @@ import { AssessmentNativeDiscovery } from './assessmentNativeDiscovery';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AssessmentAiCaptureHealth, AI_CAPTURE_STATUS_COMMAND, CONNECT_AI_CHAT_COMMAND, describeAiCaptureHealth, stopAssessmentCaptureForWorkspaceChange } from './assessmentAiCaptureHealth';
-import { assessmentAiChoices, assessmentChatAction, CONNECT_AI_CHAT_ACTION, LAUNCH_ASSESSMENT_AI_SESSION, suggestAssessmentChat, type TrackedAiProvider } from './assessmentAiSetup';
+import { assessmentAiChoices, assessmentChatAction, CONNECT_AI_CHAT_ACTION, LAUNCH_ASSESSMENT_AI_SESSION, pendingAssessmentCodexChats,
+	suggestAssessmentChat, type TrackedAiProvider } from './assessmentAiSetup';
 import { RailsProcessorPolicyClient } from './processorPolicy';
 import { startRecordingCommand, stopRecordingCommand, type RecordingStartChoice } from './recordingCommands';
 import { DisclosureCaptureMonitor } from './disclosureCaptureMonitor';
@@ -314,6 +315,10 @@ export async function activate(context: vscode.ExtensionContext) {
 		const action = 'Confirm & Connect This Session';
 		return await vscode.window.showWarningMessage('Authorize this exact native Codex assessment conversation?', { modal: true, detail }, action) === action;
 	};
+	const codexChatWindowStart = (recordingId: string) => (activeWorkflow?.permits(recordingId, 'codex')
+		? activeAssessment?.assessmentStartedAtForRecording(recordingId) : undefined) ?? recording.startedAt;
+	const pendingCodexChats = (recordingId: string) => pendingAssessmentCodexChats(activeDiscovery?.getConfirmationCandidates() ?? [],
+		recordingId, codexChatWindowStart(recordingId), (activeNativeCodex?.getApprovals(recordingId) ?? []).map(source => source.sourceSessionId));
 	context.subscriptions.push(aiCaptureStatus, captureHealth, assessmentStatusChanged,
 		vscode.commands.registerCommand(AI_CAPTURE_STATUS_COMMAND, () => {
 			const view = captureHealth.view;
@@ -338,8 +343,9 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (connectingAssessmentChat) { return; }
 			connectingAssessmentChat = true;
 			try {
+				const ideProviders = nativeIdeProviders();
 				const choices = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Checking assessment AI chat options' },
-					() => assessmentAiChoices(['codex', ...nativeIdeProviders()], provider => workflow.supportsNative(provider),
+					() => assessmentAiChoices(activeDiscovery ? ['codex', ...ideProviders] : ideProviders, provider => workflow.supportsNative(provider),
 						async () => (await availableTrackedProviders()).filter(provider => workflow.permits(id, provider))));
 				if (recording.sessionId !== id) { return; }
 				if (!choices.length) {
@@ -413,39 +419,12 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 					return;
 				}
-				if (!activeNativeCodex) { return; }
-				const configured = vscode.workspace.getConfiguration('ai-developer-tracker.codex').inspect<string>('sessionsDirectory')?.globalValue;
-				const directory = codexSessionsDirectory(configured);
-				const candidates = activeDiscovery?.getConfirmationCandidates() ?? [];
-				const suggested = suggestAssessmentChat(candidates, recording.startedAt,
-					chat => chat.status === 'eligible' && chat.workspaceId && chat.sourceSessionId ? chat.createdAt : undefined);
-				let filePath = suggested && activeDiscovery?.resolveCandidatePath(suggested.sourceFileId);
-				const items: (vscode.QuickPickItem & { resolvedPath?: string })[] = activeAssessmentDiscovery?.buildPickItems(candidates, directory, candidates.length) ?? [];
-				if (!filePath && items.length > 0) {
-					items.push({
-						label: '$(folder) Browse Session File',
-						description: 'Select JSONL session file manually',
-					});
-					const picked = await vscode.window.showQuickPick(items, {
-						title: 'Select verified Codex assessment chat',
-						placeHolder: 'Choose a detected session or browse manually'
-					});
-					if (!picked || recording.sessionId !== id) { return; }
-					filePath = picked.resolvedPath;
-				} else if (!filePath) {
-					const browse = 'Browse Session File';
-					const action = await vscode.window.showInformationMessage(
-						'Open a dedicated Codex chat in this workspace. Send a short setup message if the chat has not saved yet, then select Connect AI Chat again.', browse);
-					if (action !== browse || recording.sessionId !== id) { return; }
+				await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Looking for Codex assessment chats' },
+					async () => activeDiscovery?.scanNow());
+				if (recording.sessionId !== id || !workflow.permits(id, 'codex')) { return; }
+				if (!await activeAssessmentDiscovery?.reviewDetected(id, pendingCodexChats(id))) {
+					void vscode.window.showInformationMessage('No Codex assessment chats are available to connect. Open a Codex chat in the assessment folder, then try Connect AI Chat again after the chat has saved. Wait for capture to be ready before sending assessment prompts.');
 				}
-				if (!filePath) {
-					const selected = await vscode.window.showOpenDialog({ defaultUri: vscode.Uri.file(directory), canSelectFiles: true, canSelectFolders: false, canSelectMany: false,
-						filters: { 'Codex session records': ['jsonl'] }, title: 'Select the exact Codex session record for this assessment chat', openLabel: 'Verify selected session' });
-					if (!selected?.[0] || selected[0].scheme !== 'file' || recording.sessionId !== id) { return; }
-					filePath = selected[0].fsPath;
-				}
-				await activeNativeCodex.connect(filePath, directory, tracker.getApprovedFolders().map(folder => ({ path: folder.uri.fsPath,
-					workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex') })), confirmNativeCodex);
 			} catch {
 				if (recording.sessionId === id) {
 					void vscode.window.showWarningMessage('Native AI connection unavailable. Check server capability, active consent and the selected session metadata/workspace.');
@@ -570,6 +549,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			path: folder.uri.fsPath, workspaceId: createHash('sha256').update(folder.uri.toString()).digest('hex')
 		})), {
 			sessionsDirectory: codexConfiguration.inspect<string>('sessionsDirectory')?.globalValue,
+			discoverSince: codexChatWindowStart,
 			startToleranceMs: 30000,
 			watch: (root, created, changed) => {
 				const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root), '**/*.jsonl'), false, false, true);
@@ -587,8 +567,9 @@ export async function activate(context: vscode.ExtensionContext) {
 			},
 			onCandidatesChanged: candidates => {
 				output.appendLine(`Codex session candidates updated: ${candidates.length} candidate(s).`);
-				if (activeAssessment?.isAssociatedSession(recording.sessionId ?? '')) {
-					if (!connectingAssessmentChat) { activeAssessmentDiscovery?.notify(candidates); }
+				const id = recording.sessionId;
+				if (id && activeAssessment?.isAssociatedSession(id)) {
+					if (!connectingAssessmentChat) { activeAssessmentDiscovery?.notify(pendingCodexChats(id)); }
 				} else {
 					ui?.notify(candidates);
 				}

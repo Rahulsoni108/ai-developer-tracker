@@ -74,6 +74,25 @@ suite('Explicit prospective native Codex connection', function () {
 		await writeFile(first.path, ''); await until(() => notices.includes('interrupted'));
 		assert.equal(capture.getApprovals(recording.sessionId!).length, 1); assert.equal(events.length, 2);
 	});
+	test('reconnects the same chat on a resumed recording with fresh consent and skips interrupted activity', async () => {
+		const source = await session();
+		assert.equal(await connect(source.path), true);
+		const originalRecording = recording.sessionId;
+		recording.stop();
+		await appendFile(source.path, record('PRIVATE while disconnected'));
+		await recording.start();
+		const resumedRecording = recording.sessionId!;
+		assert.notEqual(resumedRecording, originalRecording);
+		assert.deepEqual(capture.getApprovals(resumedRecording), []);
+		assert.equal(await connect(source.path), true);
+		assert.equal(grants, 2);
+		assert.equal(dialogs, 2);
+		assert.equal(events.length, 0);
+		await appendFile(source.path, record('Synthetic after reconnect'));
+		await until(() => events.length === 1);
+		assert.equal(events[0].sessionId, resumedRecording);
+		assert.equal(events[0].sourceSessionId, source.id);
+	});
 	test('recording stop, withdrawal and another recording cannot restore the old source or count', async () => {
 		const source = await session(); assert.equal(await connect(source.path), true);
 		allowed = false; await appendFile(source.path, record('PRIVATE revoked')); await new Promise(resolve => setTimeout(resolve, 1200)); assert.equal(events.length, 0);

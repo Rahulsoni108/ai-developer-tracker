@@ -189,6 +189,11 @@ export class AssessmentController {
 			...(this.pendingEvents !== undefined ? { pendingEvents: this.pendingEvents } : {}), uploadConsent: this.consent, ...(this.delivery?.status ? { uploadStatus: this.delivery.status } : {}) };
 	}
 	isAssociatedSession(id: string): boolean { return this.metadata?.localRecordingSessionIds.includes(id) ?? false; }
+	assessmentStartedAtForRecording(id: string): string | undefined {
+		const status = this.metadata?.serverStatus;
+		return this.metadata?.connection.mode === 'rails' && status?.state === 'active' && status.localRecordingSessionIds.includes(id)
+			? status.startedAt : undefined;
+	}
 	reportCaptureInterruption(id: string, reason: AssessmentFailure | 'timeout'): void {
 		if (!this.disposed && this.recording.sessionId === id && this.isAssociatedSession(id) && !this.submitting) {
 			this.consent = false;
